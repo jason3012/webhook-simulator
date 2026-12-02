@@ -86,7 +86,9 @@ func claim(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64
 	defer tx.Rollback()
 	var claim delivery.Claim
 	err = tx.QueryRowContext(ctx, `SELECT d.id, d.event_id, d.destination_id, dst.route, e.payload,
-		d.generation + 1, d.attempts_in_epoch + 1
+		d.generation + 1,
+		(SELECT COUNT(*) FROM attempts history WHERE history.delivery_id = d.id) + 1,
+		d.attempts_in_epoch + 1
 		FROM deliveries d
 		JOIN events e ON e.id = d.event_id
 		JOIN destinations dst ON dst.id = d.destination_id
@@ -99,7 +101,7 @@ func claim(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64
 		ORDER BY d.due_tick, d.id LIMIT 1`, delivery.Queued, delivery.RetryWait, tick, tick,
 		delivery.Inflight, deliveryID, deliveryID).Scan(
 		&claim.DeliveryID, &claim.EventID, &claim.Destination, &claim.Route, &claim.Payload,
-		&claim.Generation, &claim.Attempt)
+		&claim.Generation, &claim.Attempt, &claim.EpochAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return delivery.Claim{}, delivery.ErrNoEligibleDelivery
 	}
@@ -110,7 +112,7 @@ func claim(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64
 	claim.LeaseDeadline = tick + leaseTicks
 	result, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, generation = ?, lease_owner = ?,
 		lease_deadline = ?, attempts_in_epoch = ? WHERE id = ? AND status IN (?, ?)`,
-		delivery.Inflight, claim.Generation, owner, claim.LeaseDeadline, claim.Attempt, claim.DeliveryID,
+		delivery.Inflight, claim.Generation, owner, claim.LeaseDeadline, claim.EpochAttempt, claim.DeliveryID,
 		delivery.Queued, delivery.RetryWait)
 	if err != nil {
 		return delivery.Claim{}, err
@@ -164,6 +166,52 @@ func ReplayNow(ctx context.Context, db *sql.DB, deliveryID string, tick int64) (
 	return affected == 1, err
 }
 
+func RepairDestination(ctx context.Context, db *sql.DB, destinationID, route string) error {
+	_, err := db.ExecContext(ctx, "UPDATE destinations SET route = ? WHERE id = ?", route, destinationID)
+	return err
+}
+
+func ReopenTerminal(ctx context.Context, db *sql.DB, deliveryID string, tick int64) (bool, error) {
+	result, err := db.ExecContext(ctx, `UPDATE deliveries SET status = ?, due_tick = ?, retry_epoch = retry_epoch + 1,
+		attempts_in_epoch = 0, last_error = '' WHERE id = ? AND status IN (?, ?)`,
+		delivery.Queued, tick, deliveryID, delivery.Terminal, delivery.Quarantined)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected == 1, err
+}
+
+func Quarantine(ctx context.Context, db *sql.DB, deliveryID, reason string) (bool, error) {
+	result, err := db.ExecContext(ctx, `UPDATE deliveries SET status = ?, last_error = ?
+		WHERE id = ? AND status = ?`, delivery.Quarantined, reason, deliveryID, delivery.Terminal)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected == 1, err
+}
+
+func ListSnapshots(ctx context.Context, db *sql.DB) ([]delivery.Snapshot, error) {
+	rows, err := db.QueryContext(ctx, `SELECT d.id, d.event_id, d.status,
+		(SELECT COUNT(*) FROM attempts a WHERE a.delivery_id = d.id), d.retry_epoch, d.last_error
+		FROM deliveries d ORDER BY d.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var snapshots []delivery.Snapshot
+	for rows.Next() {
+		var snapshot delivery.Snapshot
+		if err := rows.Scan(&snapshot.DeliveryID, &snapshot.EventID, &snapshot.Status, &snapshot.Attempts,
+			&snapshot.RetryEpoch, &snapshot.LastError); err != nil {
+			return nil, err
+		}
+		snapshots = append(snapshots, snapshot)
+	}
+	return snapshots, rows.Err()
+}
+
 func boolInt(value bool) int {
 	if value {
 		return 1
@@ -184,7 +232,7 @@ func Complete(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64,
 	if sendErr != nil || statusCode == 408 || statusCode == 429 || statusCode >= 500 {
 		disposition = "retryable"
 		nextStatus = delivery.RetryWait
-		dueTick = tick + int64(1<<(claim.Attempt-1))
+		dueTick = tick + int64(1<<(claim.EpochAttempt-1))
 		if sendErr != nil {
 			diagnostic = sendErr.Error()
 		} else {
@@ -229,8 +277,9 @@ func Complete(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64,
 
 func GetSnapshot(ctx context.Context, db *sql.DB, deliveryID string) (delivery.Snapshot, error) {
 	var snapshot delivery.Snapshot
-	err := db.QueryRowContext(ctx, `SELECT id, event_id, status, attempts_in_epoch, retry_epoch, last_error
-		FROM deliveries WHERE id = ?`, deliveryID).Scan(&snapshot.DeliveryID, &snapshot.EventID,
+	err := db.QueryRowContext(ctx, `SELECT d.id, d.event_id, d.status,
+		(SELECT COUNT(*) FROM attempts a WHERE a.delivery_id = d.id), d.retry_epoch, d.last_error
+		FROM deliveries d WHERE d.id = ?`, deliveryID).Scan(&snapshot.DeliveryID, &snapshot.EventID,
 		&snapshot.Status, &snapshot.Attempts, &snapshot.RetryEpoch, &snapshot.LastError)
 	return snapshot, err
 }

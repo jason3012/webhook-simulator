@@ -5,11 +5,12 @@ import "fmt"
 type Status string
 
 const (
-	Queued    Status = "queued"
-	Inflight  Status = "inflight"
-	RetryWait Status = "retry_wait"
-	Delivered Status = "delivered"
-	Terminal  Status = "terminal"
+	Queued      Status = "queued"
+	Inflight    Status = "inflight"
+	RetryWait   Status = "retry_wait"
+	Delivered   Status = "delivered"
+	Terminal    Status = "terminal"
+	Quarantined Status = "quarantined"
 )
 
 type Claim struct {
@@ -20,6 +21,7 @@ type Claim struct {
 	Payload       string
 	Generation    int
 	Attempt       int
+	EpochAttempt  int
 	Owner         string
 	LeaseDeadline int64
 }

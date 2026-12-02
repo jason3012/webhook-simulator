@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/jason3012/webhook-simulator/internal/crash"
+	"github.com/jason3012/webhook-simulator/internal/progress"
 	"github.com/jason3012/webhook-simulator/internal/scenario"
 	"github.com/jason3012/webhook-simulator/internal/spike"
 	"github.com/jason3012/webhook-simulator/internal/tui"
@@ -42,6 +44,9 @@ func run(arguments []string) int {
 	}
 	if len(arguments) > 0 && arguments[0] == "play" {
 		return runPlay(arguments[1:])
+	}
+	if len(arguments) > 0 && arguments[0] == "sandbox" {
+		return runSandbox(arguments[1:])
 	}
 	if len(arguments) > 0 && (arguments[0] == "--help" || arguments[0] == "-h" || arguments[0] == "help") {
 		printHelp()
@@ -82,12 +87,9 @@ func runList(arguments []string) int {
 	if err := flags.Parse(arguments); err != nil {
 		return 2
 	}
-	missions := []map[string]any{
-		{"id": "tutorial", "version": 1, "available": true},
-		{"id": "lost-response", "version": 1, "available": true},
-		{"id": "stale-worker", "version": 1, "available": true},
-		{"id": "rate-limit", "version": 1, "available": true},
-		{"id": "partial-fanout", "version": 1, "available": true},
+	missions := []map[string]any{{"id": "tutorial", "version": 1, "available": true}}
+	for _, incident := range scenario.CampaignIncidents {
+		missions = append(missions, map[string]any{"id": incident, "version": 1, "available": true})
 	}
 	if *jsonOutput {
 		payload := map[string]any{"schema_version": "hookshift.missions.v1", "missions": missions}
@@ -110,23 +112,68 @@ func runVerify(arguments []string) int {
 	incident := arguments[0]
 	flags := flag.NewFlagSet("verify "+incident, flag.ContinueOnError)
 	seed := flags.Int64("seed", 42, "deterministic scenario seed")
-	path := flags.String("path", "stable-retry", "operator route")
+	path := flags.String("path", "canonical", "operator route")
 	jsonOutput := flags.Bool("json", false, "emit versioned JSON")
 	plain := flags.Bool("plain", false, "emit a plain transcript")
 	stateDir := flags.String("state-dir", "", "retain run databases in this directory")
+	exportPath := flags.String("export", "", "write an atomic JSON result export")
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return 2
 	}
+	if incident == "all" {
+		results := make([]scenario.Verification, 0, len(scenario.CampaignIncidents))
+		passed := true
+		for _, campaignIncident := range scenario.CampaignIncidents {
+			result, err := scenario.VerifyCampaign(context.Background(), campaignIncident, *seed, "canonical")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "hookshift:", err)
+				return 3
+			}
+			results = append(results, result)
+			passed = passed && result.Passed
+		}
+		report := map[string]any{"schema_version": "hookshift.campaign.v1", "passed": passed, "results": results}
+		if *exportPath != "" {
+			if err := writeExport(*exportPath, report); err != nil {
+				fmt.Fprintln(os.Stderr, "hookshift export:", err)
+				return 3
+			}
+		}
+		if *jsonOutput && !*plain {
+			encoder := json.NewEncoder(os.Stdout)
+			encoder.SetIndent("", "  ")
+			if err := encoder.Encode(report); err != nil {
+				return 3
+			}
+		} else {
+			for _, result := range results {
+				printDebrief(result)
+			}
+		}
+		return boolExit(passed)
+	}
 	var result scenario.Verification
 	var err error
-	if incident == "lost-response" {
-		result, err = scenario.VerifyLostResponse(context.Background(), *seed, *path, *stateDir)
+	if incident == "lost-response" && *stateDir != "" {
+		selectedPath := *path
+		if selectedPath == "canonical" {
+			selectedPath = "stable-retry"
+		} else if selectedPath == "losing" {
+			selectedPath = "fresh-event"
+		}
+		result, err = scenario.VerifyLostResponse(context.Background(), *seed, selectedPath, *stateDir)
 	} else {
-		result, err = scenario.VerifyPreview(context.Background(), incident, *seed)
+		result, err = scenario.VerifyCampaign(context.Background(), incident, *seed, *path)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "hookshift:", err)
 		return 3
+	}
+	if *exportPath != "" {
+		if err := writeExport(*exportPath, result); err != nil {
+			fmt.Fprintln(os.Stderr, "hookshift export:", err)
+			return 3
+		}
 	}
 	if *jsonOutput && !*plain {
 		if err := scenario.EncodeJSON(result); err != nil {
@@ -149,6 +196,10 @@ func runPlay(arguments []string) int {
 	}
 	flags := flag.NewFlagSet("play", flag.ContinueOnError)
 	seed := flags.Int64("seed", 42, "deterministic scenario seed")
+	_ = flags.Bool("ascii", false, "use ASCII-only rendering")
+	_ = flags.Bool("no-color", false, "disable color")
+	_ = flags.Bool("reduced-motion", false, "disable nonessential motion")
+	progressPath := flags.String("progress", "", "campaign progress file")
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return 2
 	}
@@ -164,13 +215,19 @@ func runPlay(arguments []string) int {
 		return boolExit(result.Passed)
 	}
 	if arguments[0] != "lost-response" {
-		result, err := scenario.VerifyPreview(context.Background(), arguments[0], *seed)
+		result, err := scenario.VerifyCampaign(context.Background(), arguments[0], *seed, "canonical")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "hookshift:", err)
 			return 2
 		}
 		fmt.Printf("%s\n\nCanonical preview route: inspect the evidence, advance logical time, and preserve healthy work.\n\n", strings.ToUpper(strings.ReplaceAll(arguments[0], "-", " ")))
 		printDebrief(result)
+		if result.Passed && *progressPath != "" {
+			if err := progress.MarkComplete(*progressPath, arguments[0]); err != nil {
+				fmt.Fprintln(os.Stderr, "hookshift progress:", err)
+				return 3
+			}
+		}
 		return boolExit(result.Passed)
 	}
 	fmt.Println("LOST RESPONSE\n\nShipping committed the shipment, but the sender saw the connection close.\nThe original delivery is waiting to retry.\n\n[r] replay the stable delivery  [f] publish a fresh event")
@@ -185,6 +242,41 @@ func runPlay(arguments []string) int {
 		return 3
 	}
 	printDebrief(result)
+	if result.Passed && *progressPath != "" {
+		if err := progress.MarkComplete(*progressPath, arguments[0]); err != nil {
+			fmt.Fprintln(os.Stderr, "hookshift progress:", err)
+			return 3
+		}
+	}
+	return boolExit(result.Passed)
+}
+
+func runSandbox(arguments []string) int {
+	flags := flag.NewFlagSet("sandbox", flag.ContinueOnError)
+	seed := flags.Int64("seed", 42, "deterministic sandbox seed")
+	events := flags.Int("events", 5, "number of events (1-100)")
+	destinations := flags.Int("destinations", 2, "number of destinations (1-3)")
+	jsonOutput := flags.Bool("json", false, "emit versioned JSON")
+	_ = flags.Bool("ascii", false, "use ASCII-only rendering")
+	_ = flags.Bool("no-color", false, "disable color")
+	_ = flags.Bool("reduced-motion", false, "disable nonessential motion")
+	if err := flags.Parse(arguments); err != nil {
+		return 2
+	}
+	result, err := scenario.VerifySandbox(context.Background(), scenario.SandboxConfig{
+		Seed: *seed, Events: *events, Destinations: *destinations,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "hookshift:", err)
+		return 2
+	}
+	if *jsonOutput {
+		if err := scenario.EncodeJSON(result); err != nil {
+			return 3
+		}
+	} else {
+		printDebrief(result)
+	}
 	return boolExit(result.Passed)
 }
 
@@ -211,6 +303,32 @@ func boolExit(passed bool) int {
 		return 0
 	}
 	return 1
+}
+
+func writeExport(path string, value any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".hookshift-export-")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	encoder := json.NewEncoder(temporary)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(value); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temporaryPath, path)
 }
 
 func runSpike(arguments []string) int {
@@ -288,8 +406,10 @@ func printHelp() {
 Usage:
   hookshift                         open the terminal compatibility screen
   hookshift play lost-response --seed 42
+  hookshift sandbox --seed 42 --events 5 --destinations 2
   hookshift list --json
   hookshift verify lost-response --seed 42 --json
+  hookshift verify all --json
   hookshift spike concurrent-writers
   hookshift spike response-loss
   hookshift --version`)
