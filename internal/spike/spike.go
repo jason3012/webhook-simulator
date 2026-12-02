@@ -41,6 +41,15 @@ func ConcurrentWriters(ctx context.Context, executable string) (Result, error) {
 	}
 	defer os.RemoveAll(dir)
 	dbPath := filepath.Join(dir, "spike.db")
+	// Establish WAL and migrations before the processes race for write locks.
+	// The acceptance target is competing process writers, not migration startup.
+	db, err := sqlitestore.Open(dbPath)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := db.Close(); err != nil {
+		return Result{}, err
+	}
 	commands := []*exec.Cmd{
 		exec.CommandContext(ctx, executable, "spike", "writer", "--db", dbPath, "--id", "writer-a"),
 		exec.CommandContext(ctx, executable, "spike", "writer", "--db", dbPath, "--id", "writer-b"),
@@ -58,7 +67,7 @@ func ConcurrentWriters(ctx context.Context, executable string) (Result, error) {
 			return Result{}, fmt.Errorf("writer process: %w: %s", err, outputs[index].String())
 		}
 	}
-	db, err := sqlitestore.Open(dbPath)
+	db, err = sqlitestore.Open(dbPath)
 	if err != nil {
 		return Result{}, err
 	}
