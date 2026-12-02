@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/jason3012/webhook-simulator/internal/crash"
 	"github.com/jason3012/webhook-simulator/internal/scenario"
 	"github.com/jason3012/webhook-simulator/internal/spike"
 	"github.com/jason3012/webhook-simulator/internal/tui"
@@ -29,6 +30,9 @@ func run(arguments []string) int {
 	}
 	if len(arguments) > 0 && arguments[0] == "spike" {
 		return runSpike(arguments[1:])
+	}
+	if len(arguments) > 0 && arguments[0] == "__worker" {
+		return runPrivateWorker(arguments[1:])
 	}
 	if len(arguments) > 0 && arguments[0] == "list" {
 		return runList(arguments[1:])
@@ -55,6 +59,23 @@ func run(arguments []string) int {
 	return 0
 }
 
+func runPrivateWorker(arguments []string) int {
+	flags := flag.NewFlagSet("__worker", flag.ContinueOnError)
+	sender := flags.String("sender", "", "sender database")
+	receiver := flags.String("receiver", "", "receiver database")
+	deliveryID := flags.String("delivery", "", "delivery identifier")
+	checkpoint := flags.String("checkpoint", "", "checkpoint name")
+	ready := flags.String("ready", "", "checkpoint marker")
+	if err := flags.Parse(arguments); err != nil || *sender == "" || *deliveryID == "" || *ready == "" {
+		return 2
+	}
+	if err := crash.Child(context.Background(), *sender, *receiver, *deliveryID, *checkpoint, *ready); err != nil {
+		fmt.Fprintln(os.Stderr, "hookshift worker:", err)
+		return 3
+	}
+	return 0
+}
+
 func runList(arguments []string) int {
 	flags := flag.NewFlagSet("list", flag.ContinueOnError)
 	jsonOutput := flags.Bool("json", false, "emit versioned JSON")
@@ -64,6 +85,9 @@ func runList(arguments []string) int {
 	missions := []map[string]any{
 		{"id": "tutorial", "version": 1, "available": true},
 		{"id": "lost-response", "version": 1, "available": true},
+		{"id": "stale-worker", "version": 1, "available": true},
+		{"id": "rate-limit", "version": 1, "available": true},
+		{"id": "partial-fanout", "version": 1, "available": true},
 	}
 	if *jsonOutput {
 		payload := map[string]any{"schema_version": "hookshift.missions.v1", "missions": missions}
@@ -79,11 +103,12 @@ func runList(arguments []string) int {
 }
 
 func runVerify(arguments []string) int {
-	if len(arguments) == 0 || arguments[0] != "lost-response" {
-		fmt.Fprintln(os.Stderr, "usage: hookshift verify lost-response [--seed N] [--path stable-retry|fresh-event] [--json|--plain]")
+	if len(arguments) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: hookshift verify <incident> [--seed N] [--json|--plain]")
 		return 2
 	}
-	flags := flag.NewFlagSet("verify lost-response", flag.ContinueOnError)
+	incident := arguments[0]
+	flags := flag.NewFlagSet("verify "+incident, flag.ContinueOnError)
 	seed := flags.Int64("seed", 42, "deterministic scenario seed")
 	path := flags.String("path", "stable-retry", "operator route")
 	jsonOutput := flags.Bool("json", false, "emit versioned JSON")
@@ -92,7 +117,13 @@ func runVerify(arguments []string) int {
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return 2
 	}
-	result, err := scenario.VerifyLostResponse(context.Background(), *seed, *path, *stateDir)
+	var result scenario.Verification
+	var err error
+	if incident == "lost-response" {
+		result, err = scenario.VerifyLostResponse(context.Background(), *seed, *path, *stateDir)
+	} else {
+		result, err = scenario.VerifyPreview(context.Background(), incident, *seed)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "hookshift:", err)
 		return 3
@@ -133,8 +164,14 @@ func runPlay(arguments []string) int {
 		return boolExit(result.Passed)
 	}
 	if arguments[0] != "lost-response" {
-		fmt.Fprintf(os.Stderr, "unknown mission %q\n", arguments[0])
-		return 2
+		result, err := scenario.VerifyPreview(context.Background(), arguments[0], *seed)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "hookshift:", err)
+			return 2
+		}
+		fmt.Printf("%s\n\nCanonical preview route: inspect the evidence, advance logical time, and preserve healthy work.\n\n", strings.ToUpper(strings.ReplaceAll(arguments[0], "-", " ")))
+		printDebrief(result)
+		return boolExit(result.Passed)
 	}
 	fmt.Println("LOST RESPONSE\n\nShipping committed the shipment, but the sender saw the connection close.\nThe original delivery is waiting to retry.\n\n[r] replay the stable delivery  [f] publish a fresh event")
 	choice, _ := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -178,7 +215,7 @@ func boolExit(passed bool) int {
 
 func runSpike(arguments []string) int {
 	if len(arguments) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hookshift spike <concurrent-writers|response-loss|writer>")
+		fmt.Fprintln(os.Stderr, "usage: hookshift spike <concurrent-writers|response-loss|crash-recovery|writer>")
 		return 2
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -195,6 +232,29 @@ func runSpike(arguments []string) int {
 		result, err = spike.ConcurrentWriters(ctx, executable)
 	case "response-loss":
 		result, err = spike.ResponseLoss(ctx)
+	case "crash-recovery":
+		flags := flag.NewFlagSet("spike crash-recovery", flag.ContinueOnError)
+		checkpoint := flags.String("checkpoint", "claim-before-send", "crash checkpoint")
+		if parseErr := flags.Parse(arguments[1:]); parseErr != nil {
+			return 2
+		}
+		executable, executableErr := os.Executable()
+		if executableErr != nil {
+			fmt.Fprintln(os.Stderr, "hookshift:", executableErr)
+			return 3
+		}
+		crashResult, crashErr := crash.Run(ctx, executable, *checkpoint)
+		if printErr := crash.Print(crashResult); printErr != nil {
+			return 3
+		}
+		if crashErr != nil {
+			fmt.Fprintln(os.Stderr, "hookshift:", crashErr)
+			return 3
+		}
+		if !crashResult.Passed {
+			return 1
+		}
+		return 0
 	case "writer":
 		flags := flag.NewFlagSet("spike writer", flag.ContinueOnError)
 		dbPath := flags.String("db", "", "database path")

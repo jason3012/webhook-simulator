@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/jason3012/webhook-simulator/internal/sqlitestore"
 )
@@ -49,25 +48,7 @@ func (receiver *ScenarioReceiver) Handler() http.Handler {
 }
 
 func (receiver *ScenarioReceiver) commit(ctx context.Context, deliveryID, body string) error {
-	tx, err := receiver.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err = tx.ExecContext(ctx, `INSERT INTO request_journal(delivery_id, payload, received_at)
-		VALUES(?, ?, ?)`, deliveryID, body, now); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO receiver_receipts(delivery_id, body, received_at)
-		VALUES(?, ?, ?)`, deliveryID, body, now); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO shipments(delivery_id, payload, created_at)
-		VALUES(?, ?, ?)`, deliveryID, body, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return sqlitestore.ApplyReceiverEffect(ctx, receiver.db, deliveryID, body)
 }
 
 func LostResponseHandler(db *sql.DB) http.Handler {

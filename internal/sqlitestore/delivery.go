@@ -7,19 +7,35 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jason3012/webhook-simulator/internal/delivery"
 )
 
 var ErrEventConflict = errors.New("event ID already exists with different payload")
 
+type Destination struct {
+	ID    string
+	Route string
+}
+
 func Publish(ctx context.Context, db *sql.DB, eventID, payload, destinationID, route string, tick int64, maxAttempts int) (string, error) {
-	hashBytes := sha256.Sum256([]byte(payload))
-	payloadHash := hex.EncodeToString(hashBytes[:])
-	deliveryID := delivery.StableID(eventID, destinationID)
-	tx, err := db.BeginTx(ctx, nil)
+	ids, err := PublishMany(ctx, db, eventID, payload, []Destination{{ID: destinationID, Route: route}}, tick, maxAttempts)
 	if err != nil {
 		return "", err
+	}
+	return ids[0], nil
+}
+
+func PublishMany(ctx context.Context, db *sql.DB, eventID, payload string, destinations []Destination, tick int64, maxAttempts int) ([]string, error) {
+	if len(destinations) == 0 {
+		return nil, fmt.Errorf("at least one destination is required")
+	}
+	hashBytes := sha256.Sum256([]byte(payload))
+	payloadHash := hex.EncodeToString(hashBytes[:])
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
 	}
 	defer tx.Rollback()
 	var existingHash string
@@ -27,26 +43,31 @@ func Publish(ctx context.Context, db *sql.DB, eventID, payload, destinationID, r
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if _, err = tx.ExecContext(ctx, "INSERT INTO events(id, payload, payload_hash, created_tick) VALUES(?, ?, ?, ?)", eventID, payload, payloadHash, tick); err != nil {
-			return "", err
+			return nil, err
 		}
 	case err != nil:
-		return "", err
+		return nil, err
 	case existingHash != payloadHash:
-		return "", ErrEventConflict
+		return nil, ErrEventConflict
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO destinations(id, route) VALUES(?, ?)
-		ON CONFLICT(id) DO UPDATE SET route = excluded.route`, destinationID, route); err != nil {
-		return "", err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO deliveries
-		(id, event_id, destination_id, status, due_tick, max_attempts)
-		VALUES(?, ?, ?, ?, ?, ?)`, deliveryID, eventID, destinationID, delivery.Queued, tick, maxAttempts); err != nil {
-		return "", err
+	deliveryIDs := make([]string, 0, len(destinations))
+	for _, destination := range destinations {
+		deliveryID := delivery.StableID(eventID, destination.ID)
+		if _, err = tx.ExecContext(ctx, `INSERT INTO destinations(id, route) VALUES(?, ?)
+			ON CONFLICT(id) DO UPDATE SET route = excluded.route`, destination.ID, destination.Route); err != nil {
+			return nil, err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO deliveries
+			(id, event_id, destination_id, status, due_tick, max_attempts)
+			VALUES(?, ?, ?, ?, ?, ?)`, deliveryID, eventID, destination.ID, delivery.Queued, tick, maxAttempts); err != nil {
+			return nil, err
+		}
+		deliveryIDs = append(deliveryIDs, deliveryID)
 	}
 	if err := tx.Commit(); err != nil {
-		return "", err
+		return nil, err
 	}
-	return deliveryID, nil
+	return deliveryIDs, nil
 }
 
 func ClaimNext(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64) (delivery.Claim, error) {
@@ -70,9 +91,13 @@ func claim(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64
 		JOIN events e ON e.id = d.event_id
 		JOIN destinations dst ON dst.id = d.destination_id
 		WHERE d.status IN (?, ?) AND d.due_tick <= ? AND dst.paused = 0
+		AND dst.next_eligible_tick <= ?
+		AND (SELECT COUNT(*) FROM deliveries active WHERE active.destination_id = d.destination_id
+			AND active.status = ?) < dst.capacity
 		AND d.attempts_in_epoch < d.max_attempts
 		AND (? = '' OR d.id = ?)
-		ORDER BY d.due_tick, d.id LIMIT 1`, delivery.Queued, delivery.RetryWait, tick, deliveryID, deliveryID).Scan(
+		ORDER BY d.due_tick, d.id LIMIT 1`, delivery.Queued, delivery.RetryWait, tick, tick,
+		delivery.Inflight, deliveryID, deliveryID).Scan(
 		&claim.DeliveryID, &claim.EventID, &claim.Destination, &claim.Route, &claim.Payload,
 		&claim.Generation, &claim.Attempt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -102,6 +127,48 @@ func claim(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64
 		return delivery.Claim{}, err
 	}
 	return claim, nil
+}
+
+func ConfigureDestination(ctx context.Context, db *sql.DB, destinationID string, capacity int, paused bool, nextEligibleTick int64) error {
+	if capacity < 1 {
+		return fmt.Errorf("capacity must be positive")
+	}
+	_, err := db.ExecContext(ctx, `UPDATE destinations SET capacity = ?, paused = ?, next_eligible_tick = ? WHERE id = ?`,
+		capacity, boolInt(paused), nextEligibleTick, destinationID)
+	return err
+}
+
+func DestinationCooldown(ctx context.Context, db *sql.DB, destinationID string) (int64, error) {
+	var tick int64
+	err := db.QueryRowContext(ctx, "SELECT next_eligible_tick FROM destinations WHERE id = ?", destinationID).Scan(&tick)
+	return tick, err
+}
+
+func RecoverExpired(ctx context.Context, db *sql.DB, tick int64) (int64, error) {
+	result, err := db.ExecContext(ctx, `UPDATE deliveries SET status = ?, due_tick = ?, lease_owner = NULL,
+		lease_deadline = NULL, last_error = 'lease expired' WHERE status = ? AND lease_deadline < ?`,
+		delivery.RetryWait, tick, delivery.Inflight, tick)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+func ReplayNow(ctx context.Context, db *sql.DB, deliveryID string, tick int64) (bool, error) {
+	result, err := db.ExecContext(ctx, `UPDATE deliveries SET due_tick = MIN(due_tick, ?)
+		WHERE id = ? AND status IN (?, ?)`, tick, deliveryID, delivery.Queued, delivery.RetryWait)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected == 1, err
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 func Complete(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64, statusCode int, sendErr error) error {
@@ -185,4 +252,26 @@ func ReceiverCounts(ctx context.Context, db *sql.DB) (requests, receipts, shipme
 		}
 	}
 	return requests, receipts, shipments, nil
+}
+
+func ApplyReceiverEffect(ctx context.Context, db *sql.DB, deliveryID, payload string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO request_journal(delivery_id, payload, received_at)
+		VALUES(?, ?, ?)`, deliveryID, payload, now); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO receiver_receipts(delivery_id, body, received_at)
+		VALUES(?, ?, ?)`, deliveryID, payload, now); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO shipments(delivery_id, payload, created_at)
+		VALUES(?, ?, ?)`, deliveryID, payload, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
