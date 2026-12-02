@@ -1,0 +1,20 @@
+goos: darwin
+goarch: amd64
+pkg: github.com/jason3012/webhook-simulator/internal/scenario
+cpu: VirtualApple @ 2.50GHz
+BenchmarkHealthyTraffic/workers_1-8                 1     84388000 ns/op
+BenchmarkHealthyTraffic/workers_1-8                 1     73876292 ns/op
+BenchmarkHealthyTraffic/workers_1-8                 1     80195500 ns/op
+BenchmarkHealthyTraffic/workers_2-8                 1     64350958 ns/op
+BenchmarkHealthyTraffic/workers_2-8                 1     66196375 ns/op
+BenchmarkHealthyTraffic/workers_2-8                 1     64093500 ns/op
+BenchmarkHealthyTraffic/workers_4-8                 1     62481083 ns/op
+BenchmarkHealthyTraffic/workers_4-8                 1     62697417 ns/op
+BenchmarkHealthyTraffic/workers_4-8                 1     64830792 ns/op
+BenchmarkOutageBacklog1000-8                        1   1325015167 ns/op
+BenchmarkOutageBacklog1000-8                        1   1336354583 ns/op
+BenchmarkOutageBacklog1000-8                        1   1305141208 ns/op
+BenchmarkSlowDestinationShared-8                    1    131275667 ns/op
+BenchmarkSlowDestinationShared-8                    1    132029500 ns/op
+BenchmarkSlowDestinationShared-8                    1    131272209 ns/op
+PASS

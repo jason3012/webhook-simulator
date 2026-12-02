@@ -27,3 +27,7 @@ The verifier's JSON uses `hookshift.verify.v1`. Exit code 0 means every scenario
 The playable preview contains the tutorial plus four incidents with different mechanics: uncertain acknowledgement, stale-worker fencing, persisted receiver cooldown, and selective repair after partial fanout. See [docs/preview.md](docs/preview.md) for the evidence each route exposes.
 
 The full campaign contains 12 incidents, each with canonical and losing routes backed by sender or receiver state. The sandbox accepts 1–100 events and 1–3 fixture destinations. `--ascii`, `--no-color`, and `--reduced-motion` are accepted by play and sandbox paths; plain verifier output never emits ANSI control sequences. See [docs/campaign.md](docs/campaign.md).
+
+Release candidates are CGO-free, checksummed archives for macOS arm64 and Linux amd64. Read [the release evidence](docs/release.md), [benchmark methodology](docs/benchmarks.md), and [current limitations](LIMITATIONS.md) before making a platform or performance claim. No GitHub Release has been published yet.
+
+Phase-by-phase results and commit IDs are collected in [acceptance evidence](docs/acceptance-evidence.md).
