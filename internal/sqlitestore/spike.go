@@ -3,16 +3,17 @@ package sqlitestore
 import (
 	"context"
 	"database/sql"
-	_ "embed"
+	"embed"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-//go:embed migrations/001_spike.sql
-var spikeMigration string
+//go:embed migrations/*.sql
+var migrations embed.FS
 
 func Open(path string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", path)
@@ -33,11 +34,55 @@ func Open(path string) (*sql.DB, error) {
 			return nil, fmt.Errorf("configure sqlite: %w", err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, spikeMigration); err != nil {
+	if err := applyMigrations(ctx, db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("apply embedded migration: %w", err)
+		return nil, err
 	}
 	return db, nil
+}
+
+func applyMigrations(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		name TEXT PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("create migration table: %w", err)
+	}
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return fmt.Errorf("list embedded migrations: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
+			continue
+		}
+		var applied int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE name = ?", entry.Name()).Scan(&applied); err != nil {
+			return fmt.Errorf("check migration %s: %w", entry.Name(), err)
+		}
+		if applied != 0 {
+			continue
+		}
+		body, err := migrations.ReadFile("migrations/" + entry.Name())
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", entry.Name(), err)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", entry.Name(), err)
+		}
+		if _, err = tx.ExecContext(ctx, string(body)); err == nil {
+			_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO schema_migrations(name, applied_at) VALUES(?, ?)", entry.Name(), time.Now().UTC().Format(time.RFC3339Nano))
+		}
+		if err != nil {
+			tx.Rollback()
+			return fmt.Errorf("apply migration %s: %w", entry.Name(), err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", entry.Name(), err)
+		}
+	}
+	return nil
 }
 
 func SQLiteVersion(ctx context.Context, db *sql.DB) (string, error) {

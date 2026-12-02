@@ -1,0 +1,188 @@
+package sqlitestore
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+
+	"github.com/jason3012/webhook-simulator/internal/delivery"
+)
+
+var ErrEventConflict = errors.New("event ID already exists with different payload")
+
+func Publish(ctx context.Context, db *sql.DB, eventID, payload, destinationID, route string, tick int64, maxAttempts int) (string, error) {
+	hashBytes := sha256.Sum256([]byte(payload))
+	payloadHash := hex.EncodeToString(hashBytes[:])
+	deliveryID := delivery.StableID(eventID, destinationID)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var existingHash string
+	err = tx.QueryRowContext(ctx, "SELECT payload_hash FROM events WHERE id = ?", eventID).Scan(&existingHash)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err = tx.ExecContext(ctx, "INSERT INTO events(id, payload, payload_hash, created_tick) VALUES(?, ?, ?, ?)", eventID, payload, payloadHash, tick); err != nil {
+			return "", err
+		}
+	case err != nil:
+		return "", err
+	case existingHash != payloadHash:
+		return "", ErrEventConflict
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO destinations(id, route) VALUES(?, ?)
+		ON CONFLICT(id) DO UPDATE SET route = excluded.route`, destinationID, route); err != nil {
+		return "", err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO deliveries
+		(id, event_id, destination_id, status, due_tick, max_attempts)
+		VALUES(?, ?, ?, ?, ?, ?)`, deliveryID, eventID, destinationID, delivery.Queued, tick, maxAttempts); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return deliveryID, nil
+}
+
+func ClaimNext(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64) (delivery.Claim, error) {
+	return claim(ctx, db, owner, tick, leaseTicks, "")
+}
+
+func ClaimDelivery(ctx context.Context, db *sql.DB, deliveryID, owner string, tick, leaseTicks int64) (delivery.Claim, error) {
+	return claim(ctx, db, owner, tick, leaseTicks, deliveryID)
+}
+
+func claim(ctx context.Context, db *sql.DB, owner string, tick, leaseTicks int64, deliveryID string) (delivery.Claim, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return delivery.Claim{}, err
+	}
+	defer tx.Rollback()
+	var claim delivery.Claim
+	err = tx.QueryRowContext(ctx, `SELECT d.id, d.event_id, d.destination_id, dst.route, e.payload,
+		d.generation + 1, d.attempts_in_epoch + 1
+		FROM deliveries d
+		JOIN events e ON e.id = d.event_id
+		JOIN destinations dst ON dst.id = d.destination_id
+		WHERE d.status IN (?, ?) AND d.due_tick <= ? AND dst.paused = 0
+		AND d.attempts_in_epoch < d.max_attempts
+		AND (? = '' OR d.id = ?)
+		ORDER BY d.due_tick, d.id LIMIT 1`, delivery.Queued, delivery.RetryWait, tick, deliveryID, deliveryID).Scan(
+		&claim.DeliveryID, &claim.EventID, &claim.Destination, &claim.Route, &claim.Payload,
+		&claim.Generation, &claim.Attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return delivery.Claim{}, delivery.ErrNoEligibleDelivery
+	}
+	if err != nil {
+		return delivery.Claim{}, err
+	}
+	claim.Owner = owner
+	claim.LeaseDeadline = tick + leaseTicks
+	result, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, generation = ?, lease_owner = ?,
+		lease_deadline = ?, attempts_in_epoch = ? WHERE id = ? AND status IN (?, ?)`,
+		delivery.Inflight, claim.Generation, owner, claim.LeaseDeadline, claim.Attempt, claim.DeliveryID,
+		delivery.Queued, delivery.RetryWait)
+	if err != nil {
+		return delivery.Claim{}, err
+	}
+	if affected, _ := result.RowsAffected(); affected != 1 {
+		return delivery.Claim{}, delivery.ErrNoEligibleDelivery
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO attempts
+		(delivery_id, attempt_number, generation, owner, claim_tick)
+		VALUES(?, ?, ?, ?, ?)`, claim.DeliveryID, claim.Attempt, claim.Generation, owner, tick); err != nil {
+		return delivery.Claim{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return delivery.Claim{}, err
+	}
+	return claim, nil
+}
+
+func Complete(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64, statusCode int, sendErr error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	disposition := "delivered"
+	nextStatus := delivery.Delivered
+	diagnostic := ""
+	dueTick := tick
+	if sendErr != nil || statusCode == 408 || statusCode == 429 || statusCode >= 500 {
+		disposition = "retryable"
+		nextStatus = delivery.RetryWait
+		dueTick = tick + int64(1<<(claim.Attempt-1))
+		if sendErr != nil {
+			diagnostic = sendErr.Error()
+		} else {
+			diagnostic = fmt.Sprintf("HTTP %d", statusCode)
+		}
+	} else if statusCode < 200 || statusCode >= 300 {
+		disposition = "terminal"
+		nextStatus = delivery.Terminal
+		diagnostic = fmt.Sprintf("HTTP %d", statusCode)
+	}
+	if disposition == "retryable" {
+		var attempts, maxAttempts int
+		if err := tx.QueryRowContext(ctx, "SELECT attempts_in_epoch, max_attempts FROM deliveries WHERE id = ?", claim.DeliveryID).Scan(&attempts, &maxAttempts); err != nil {
+			return err
+		}
+		if attempts >= maxAttempts {
+			disposition = "exhausted"
+			nextStatus = delivery.Terminal
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, due_tick = ?, lease_owner = NULL,
+		lease_deadline = NULL, last_error = ? WHERE id = ? AND status = ? AND generation = ?
+		AND lease_owner = ? AND lease_deadline >= ?`, nextStatus, dueTick, diagnostic,
+		claim.DeliveryID, delivery.Inflight, claim.Generation, claim.Owner, tick)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected != 1 {
+		return fmt.Errorf("stale completion rejected for %s", claim.DeliveryID)
+	}
+	var nullableStatus any
+	if statusCode != 0 {
+		nullableStatus = statusCode
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE attempts SET completion_tick = ?, disposition = ?,
+		http_status = ?, diagnostic = ? WHERE delivery_id = ? AND attempt_number = ?`,
+		tick, disposition, nullableStatus, diagnostic, claim.DeliveryID, claim.Attempt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func GetSnapshot(ctx context.Context, db *sql.DB, deliveryID string) (delivery.Snapshot, error) {
+	var snapshot delivery.Snapshot
+	err := db.QueryRowContext(ctx, `SELECT id, event_id, status, attempts_in_epoch, retry_epoch, last_error
+		FROM deliveries WHERE id = ?`, deliveryID).Scan(&snapshot.DeliveryID, &snapshot.EventID,
+		&snapshot.Status, &snapshot.Attempts, &snapshot.RetryEpoch, &snapshot.LastError)
+	return snapshot, err
+}
+
+func AttemptCount(ctx context.Context, db *sql.DB, deliveryID string) (int, error) {
+	var count int
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM attempts WHERE delivery_id = ?", deliveryID).Scan(&count)
+	return count, err
+}
+
+func ReceiverCounts(ctx context.Context, db *sql.DB) (requests, receipts, shipments int, err error) {
+	for query, target := range map[string]*int{
+		"SELECT COUNT(*) FROM request_journal":   &requests,
+		"SELECT COUNT(*) FROM receiver_receipts": &receipts,
+		"SELECT COUNT(*) FROM shipments":         &shipments,
+	} {
+		if scanErr := db.QueryRowContext(ctx, query).Scan(target); scanErr != nil {
+			return 0, 0, 0, scanErr
+		}
+	}
+	return requests, receipts, shipments, nil
+}
