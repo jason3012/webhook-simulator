@@ -1,0 +1,38 @@
+name: compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate-zero:
+    name: Gate 0 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: 1.25.6
+          cache: true
+      - name: Test and vet
+        run: |
+          GOTOOLCHAIN=local go test ./...
+          GOTOOLCHAIN=local go vet ./...
+      - name: Exercise native spike
+        run: |
+          GOTOOLCHAIN=local go build -trimpath -o hookshift ./cmd/hookshift
+          ./hookshift --version
+          ./hookshift spike concurrent-writers
+          ./hookshift spike response-loss
+      - name: Build CGO-free candidate archives
+        run: VERSION=0.0.0-spike sh scripts/build-archives.sh
