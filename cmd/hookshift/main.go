@@ -306,6 +306,7 @@ func runSandbox(arguments []string) int {
 	seed := flags.Int64("seed", 42, "deterministic sandbox seed")
 	events := flags.Int("events", 5, "number of events (1-100)")
 	destinations := flags.Int("destinations", 2, "number of destinations (1-3)")
+	dropResponse := flags.Bool("drop-response", false, "drop the first response for each delivery")
 	jsonOutput := flags.Bool("json", false, "emit versioned JSON")
 	_ = flags.Bool("ascii", false, "use ASCII-only rendering")
 	_ = flags.Bool("no-color", false, "disable color")
@@ -314,7 +315,7 @@ func runSandbox(arguments []string) int {
 		return 2
 	}
 	result, err := scenario.VerifySandbox(context.Background(), scenario.SandboxConfig{
-		Seed: *seed, Events: *events, Destinations: *destinations,
+		Seed: *seed, Events: *events, Destinations: *destinations, DropResponse: *dropResponse,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "hookshift:", err)

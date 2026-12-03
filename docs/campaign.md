@@ -20,7 +20,9 @@
 The sandbox is deliberately bounded: 1–100 events and 1–3 app-owned fixture destinations. Its seed is included in stable event IDs, and its verifier asserts that every event/destination pair exists and ends in an accountable delivered state. For example:
 
 ```sh
-hookshift sandbox --seed 42 --events 10 --destinations 3 --json
+hookshift sandbox --seed 42 --events 10 --destinations 3 --drop-response --json
 ```
+
+The sandbox uses a real loopback receiver and checks its request journal and shipment records separately from the sender. With `--drop-response`, the receiver commits each shipment before closing the first request, so successful recovery takes two requests per delivery and still creates one shipment.
 
 Use `play <incident> --progress <path>` to atomically update a schema-versioned campaign progress file. `verify <incident> --export <path>` atomically writes the complete verifier result. Display switches are accepted independently of scenario state, so ASCII, color, and motion choices cannot change scoring.

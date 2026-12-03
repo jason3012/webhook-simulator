@@ -12,6 +12,7 @@ type SandboxConfig struct {
 	Seed         int64 `json:"seed"`
 	Events       int   `json:"events"`
 	Destinations int   `json:"destinations"`
+	DropResponse bool  `json:"drop_response"`
 }
 
 func VerifySandbox(ctx context.Context, config SandboxConfig) (Verification, error) {
@@ -21,33 +22,39 @@ func VerifySandbox(ctx context.Context, config SandboxConfig) (Verification, err
 	if config.Destinations < 1 || config.Destinations > 3 {
 		return Verification{}, fmt.Errorf("destinations must be between 1 and 3")
 	}
-	db, cleanup, err := campaignDB()
+	runtime, err := startRun("", config.DropResponse)
 	if err != nil {
 		return Verification{}, err
 	}
-	defer cleanup()
+	defer runtime.close()
+	db := runtime.sender
+	baseURL := "http://" + runtime.listener.Addr().String()
+	var pending []string
 	for eventIndex := 0; eventIndex < config.Events; eventIndex++ {
 		destinations := make([]sqlitestore.Destination, 0, config.Destinations)
 		for destinationIndex := 0; destinationIndex < config.Destinations; destinationIndex++ {
 			id := fmt.Sprintf("fixture-%d", destinationIndex+1)
-			destinations = append(destinations, sqlitestore.Destination{ID: id, Route: "fixture://" + id})
+			destinations = append(destinations, sqlitestore.Destination{ID: id, Route: baseURL + "/" + id})
 		}
-		if _, err := sqlitestore.PublishMany(ctx, db,
-			fmt.Sprintf("sandbox-%d-%03d", config.Seed, eventIndex), `{}`, destinations, 0, 3); err != nil {
-			return Verification{}, err
-		}
-	}
-	for {
-		claim, err := sqlitestore.ClaimNext(ctx, db, "sandbox-worker", 0, 5)
-		if err == delivery.ErrNoEligibleDelivery {
-			break
-		}
+		ids, err := sqlitestore.PublishMany(ctx, db,
+			fmt.Sprintf("sandbox-%d-%03d", config.Seed, eventIndex), `{}`, destinations, 0, 3)
 		if err != nil {
 			return Verification{}, err
 		}
-		if err := sqlitestore.Complete(ctx, db, claim, 0, 204, nil); err != nil {
-			return Verification{}, err
+		pending = append(pending, ids...)
+	}
+	for _, tick := range []int64{0, 1, 3} {
+		var retries []string
+		for _, id := range pending {
+			snapshot, err := runtime.attempt(ctx, id, tick)
+			if err != nil {
+				return Verification{}, err
+			}
+			if snapshot.Status == delivery.RetryWait {
+				retries = append(retries, id)
+			}
 		}
+		pending = retries
 	}
 	snapshots, err := sqlitestore.ListSnapshots(ctx, db)
 	if err != nil {
@@ -58,9 +65,26 @@ func VerifySandbox(ctx context.Context, config SandboxConfig) (Verification, err
 		delivered += boolInt(snapshot.Status == delivery.Delivered)
 	}
 	expected := config.Events * config.Destinations
+	requests, receipts, shipments, err := sqlitestore.ReceiverCounts(ctx, runtime.receiver)
+	if err != nil {
+		return Verification{}, err
+	}
+	expectedRequests := expected
+	if config.DropResponse {
+		expectedRequests *= 2
+	}
 	assertions := []Assertion{
 		assert("bounded deliveries created", expected, len(snapshots)),
 		assert("all sandbox deliveries accountable", expected, delivered),
+		assert("physical requests", expectedRequests, requests),
+		assert("unique receipts", expected, receipts),
+		assert("unique shipments", expected, shipments),
 	}
-	return previewResult("sandbox", config.Seed, snapshots, assertions), nil
+	result := previewResult("sandbox", config.Seed, snapshots, assertions)
+	result.Path = "healthy"
+	if config.DropResponse {
+		result.Path = "lost-response"
+	}
+	result.Requests, result.Receipts, result.Shipments = requests, receipts, shipments
+	return result, nil
 }
