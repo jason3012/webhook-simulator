@@ -20,6 +20,8 @@ go build -o hookshift ./cmd/hookshift
 ./hookshift spike response-loss
 ```
 
+In an interactive terminal, `play` opens the incident dashboard. Use Tab to move between the delivery queue, worker attempts, and receiver log on narrow screens. Press 1 or Enter for the first action, 2 for the alternative, and q to quit. The headless verifier runs the same incident actions.
+
 Run the tests with `go test ./...` and build the first candidate archives with `sh scripts/build-archives.sh`.
 
 The verifier's JSON uses `hookshift.verify.v1`. Exit code 0 means every scenario assertion passed, 1 means the scenario ran and exposed a domain failure, 2 means the invocation was invalid, and 3 means setup or execution failed. Requested machine-readable data goes to stdout; diagnostics go to stderr.

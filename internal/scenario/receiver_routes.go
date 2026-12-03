@@ -144,5 +144,39 @@ func (runtime *run) verifyReceiver(ctx context.Context, incident string, seed in
 	if losing {
 		result.Path = "losing"
 	}
-	return result, nil
+	err = runtime.addEvidence(ctx, &result)
+	return result, err
+}
+
+func (runtime *run) addEvidence(ctx context.Context, result *Verification) error {
+	rows, err := runtime.sender.QueryContext(ctx, "SELECT delivery_id, owner, claim_tick, disposition FROM attempts ORDER BY claim_tick, rowid")
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var attempt AttemptEvidence
+		if err := rows.Scan(&attempt.DeliveryID, &attempt.Worker, &attempt.Tick, &attempt.Outcome); err != nil {
+			rows.Close()
+			return err
+		}
+		result.Attempts = append(result.Attempts, attempt)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	arrivals, err := runtime.receiver.QueryContext(ctx, "SELECT delivery_id FROM request_journal ORDER BY sequence")
+	if err != nil {
+		return err
+	}
+	defer arrivals.Close()
+	for arrivals.Next() {
+		var id string
+		if err := arrivals.Scan(&id); err != nil {
+			return err
+		}
+		result.Arrivals = append(result.Arrivals, id)
+	}
+	return arrivals.Err()
 }

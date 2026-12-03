@@ -158,7 +158,8 @@ func verifyRateLimit(ctx context.Context, seed int64, losing bool) (Verification
 	}
 	result := previewResult("rate-limit", seed, []delivery.Snapshot{snapshot}, assertions)
 	result.Requests, result.Receipts, result.Shipments = requests, receipts, shipments
-	return result, nil
+	err = runtime.addEvidence(ctx, &result)
+	return result, err
 }
 
 func verifyPartialFanout(ctx context.Context, seed int64, losing bool) (Verification, error) {

@@ -213,11 +213,14 @@ func runPlay(arguments []string) int {
 	flags := flag.NewFlagSet("play", flag.ContinueOnError)
 	seed := flags.Int64("seed", 42, "deterministic scenario seed")
 	_ = flags.Bool("ascii", false, "use ASCII-only rendering")
-	_ = flags.Bool("no-color", false, "disable color")
+	noColor := flags.Bool("no-color", false, "disable color")
 	_ = flags.Bool("reduced-motion", false, "disable nonessential motion")
 	progressPath := flags.String("progress", "", "campaign progress file")
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return 2
+	}
+	if term.IsTerminal(os.Stdin.Fd()) && term.IsTerminal(os.Stdout.Fd()) && os.Getenv("TERM") != "dumb" {
+		return runDashboard(arguments[0], *seed, *progressPath, *noColor)
 	}
 	reader := bufio.NewReader(os.Stdin)
 	ctx := context.Background()
@@ -260,6 +263,55 @@ func runPlay(arguments []string) int {
 	printDebrief(result)
 	if result.Passed && *progressPath != "" {
 		if err := progress.MarkComplete(*progressPath, arguments[0]); err != nil {
+			fmt.Fprintln(os.Stderr, "hookshift progress:", err)
+			return 3
+		}
+	}
+	return boolExit(result.Passed)
+}
+
+func runDashboard(incident string, seed int64, progressPath string, noColor bool) int {
+	_, envNoColor := os.LookupEnv("NO_COLOR")
+	config := tui.BoardConfig{Title: strings.ReplaceAll(incident, "-", " "), NoColor: noColor || envNoColor}
+	switch incident {
+	case "tutorial":
+		config.Briefing, config.Action = "Follow an order from the delivery queue to Shipping.", "Dispatch one order"
+		config.Execute = func(ctx context.Context, _ bool) (scenario.Verification, error) {
+			return scenario.VerifyTutorial(ctx, seed)
+		}
+	case "lost-response":
+		config.Briefing = "Recover the order without creating a duplicate shipment."
+		config.Action, config.Alternative = "Wait for the original delivery to retry", "Publish a fresh event"
+		config.Observe = func(ctx context.Context, choose func(delivery.Snapshot) (string, error)) (scenario.Verification, error) {
+			return scenario.PlayLostResponse(ctx, seed, choose)
+		}
+	default:
+		decision, ok := campaignChoices[incident]
+		if !ok {
+			fmt.Fprintln(os.Stderr, "Unknown mission. Run hookshift list.")
+			return 2
+		}
+		config.Briefing, config.Action, config.Alternative = decision[0], decision[1], decision[2]
+		config.Execute = func(ctx context.Context, alternative bool) (scenario.Verification, error) {
+			path := "canonical"
+			if alternative {
+				path = "losing"
+			}
+			return scenario.VerifyCampaign(ctx, incident, seed, path)
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	result, finished, err := tui.Dashboard(ctx, os.Stdin, os.Stdout, config)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "hookshift:", err)
+		return 3
+	}
+	if !finished {
+		return 0
+	}
+	if result.Passed && progressPath != "" {
+		if err := progress.MarkComplete(progressPath, incident); err != nil {
 			fmt.Fprintln(os.Stderr, "hookshift progress:", err)
 			return 3
 		}

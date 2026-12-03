@@ -38,6 +38,15 @@ type Verification struct {
 	Receipts      int                 `json:"receipts"`
 	Shipments     int                 `json:"shipments"`
 	Assertions    []Assertion         `json:"assertions"`
+	Attempts      []AttemptEvidence   `json:"attempt_log,omitempty"`
+	Arrivals      []string            `json:"receiver_log,omitempty"`
+}
+
+type AttemptEvidence struct {
+	DeliveryID string `json:"delivery_id"`
+	Worker     string `json:"worker"`
+	Tick       int64  `json:"tick"`
+	Outcome    string `json:"outcome"`
 }
 
 type run struct {
@@ -151,7 +160,8 @@ func runOrder(ctx context.Context, seed int64, stateDir string, tutorial bool, c
 	for _, assertion := range result.Assertions {
 		result.Passed = result.Passed && assertion.Passed
 	}
-	return result, nil
+	err = runtime.addEvidence(ctx, &result)
+	return result, err
 }
 
 func assert(name string, expected, actual int) Assertion {
