@@ -67,14 +67,12 @@ func run(arguments []string) int {
 func runPrivateWorker(arguments []string) int {
 	flags := flag.NewFlagSet("__worker", flag.ContinueOnError)
 	sender := flags.String("sender", "", "sender database")
-	receiver := flags.String("receiver", "", "receiver database")
 	deliveryID := flags.String("delivery", "", "delivery identifier")
 	checkpoint := flags.String("checkpoint", "", "checkpoint name")
-	ready := flags.String("ready", "", "checkpoint marker")
-	if err := flags.Parse(arguments); err != nil || *sender == "" || *deliveryID == "" || *ready == "" {
+	if err := flags.Parse(arguments); err != nil || *sender == "" || *deliveryID == "" || *checkpoint == "" {
 		return 2
 	}
-	if err := crash.Child(context.Background(), *sender, *receiver, *deliveryID, *checkpoint, *ready); err != nil {
+	if err := crash.Child(context.Background(), *sender, *deliveryID, *checkpoint); err != nil {
 		fmt.Fprintln(os.Stderr, "hookshift worker:", err)
 		return 3
 	}

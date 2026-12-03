@@ -12,6 +12,9 @@ test -n "$binary"
 test "$("$binary" --version)" = "hookshift $version"
 "$binary" list --json >/dev/null
 "$binary" verify all --seed 42 --json >/dev/null
+printf '\n' | "$binary" play tutorial --seed 42 >/dev/null
+"$binary" spike crash-recovery --checkpoint claim-before-send >/dev/null
+"$binary" spike crash-recovery --checkpoint effect-before-finalize >/dev/null
 
 state_a="$work/state a"
 state_b="$work/state b"

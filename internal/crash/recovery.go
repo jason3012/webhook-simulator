@@ -1,10 +1,15 @@
 package crash
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -14,6 +19,7 @@ import (
 
 	"github.com/jason3012/webhook-simulator/internal/delivery"
 	"github.com/jason3012/webhook-simulator/internal/sqlitestore"
+	"github.com/jason3012/webhook-simulator/internal/transport"
 )
 
 type Result struct {
@@ -36,7 +42,6 @@ func Run(ctx context.Context, executable, checkpoint string) (Result, error) {
 	defer os.RemoveAll(dir)
 	senderPath := filepath.Join(dir, "sender.db")
 	receiverPath := filepath.Join(dir, "receiver.db")
-	checkpointPath := filepath.Join(dir, "checkpoint")
 	sender, err := sqlitestore.Open(senderPath)
 	if err != nil {
 		return Result{}, err
@@ -46,18 +51,45 @@ func Run(ctx context.Context, executable, checkpoint string) (Result, error) {
 		sender.Close()
 		return Result{}, err
 	}
-	deliveryID, err := sqlitestore.Publish(ctx, sender, "crash-event", `{}`, "shipping", "fixture://shipping", 0, 3)
+	defer receiver.Close()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		sender.Close()
-		receiver.Close()
+		return Result{}, err
+	}
+	defer listener.Close()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("Webhook-Delivery-ID")
+		if r.Method != http.MethodPost || id == "" {
+			http.Error(w, "expected a delivery", http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		if err := sqlitestore.ApplyReceiverEffect(r.Context(), receiver, id, string(body)); err != nil {
+			http.Error(w, "persist receipt", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := &http.Server{Handler: handler, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second}
+	go server.Serve(listener)
+	defer server.Close()
+	deliveryID, err := sqlitestore.Publish(ctx, sender, "crash-event", `{}`, "shipping", "http://"+listener.Addr().String(), 0, 3)
+	if err != nil {
+		sender.Close()
 		return Result{}, err
 	}
 	sender.Close()
-	receiver.Close()
 
-	child := exec.CommandContext(ctx, executable, "__worker", "--sender", senderPath, "--receiver", receiverPath,
-		"--delivery", deliveryID, "--checkpoint", checkpoint, "--ready", checkpointPath)
-	if output, err := startAndKill(child, checkpointPath); err != nil {
+	childCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	child := exec.CommandContext(childCtx, executable, "__worker", "--sender", senderPath,
+		"--delivery", deliveryID, "--checkpoint", checkpoint)
+	if output, err := startAndKill(child, checkpoint); err != nil {
 		return Result{}, fmt.Errorf("crash worker: %w: %s", err, output)
 	}
 	sender, err = sqlitestore.Open(senderPath)
@@ -65,11 +97,10 @@ func Run(ctx context.Context, executable, checkpoint string) (Result, error) {
 		return Result{}, err
 	}
 	defer sender.Close()
-	receiver, err = sqlitestore.Open(receiverPath)
+	before, _, _, err := sqlitestore.ReceiverCounts(ctx, receiver)
 	if err != nil {
 		return Result{}, err
 	}
-	defer receiver.Close()
 	recovered, err := sqlitestore.RecoverExpired(ctx, sender, 6)
 	if err != nil {
 		return Result{}, err
@@ -78,10 +109,11 @@ func Run(ctx context.Context, executable, checkpoint string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := sqlitestore.ApplyReceiverEffect(ctx, receiver, deliveryID, claim.Payload); err != nil {
+	status, err := send(ctx, claim)
+	if err != nil {
 		return Result{}, err
 	}
-	if err := sqlitestore.Complete(ctx, sender, claim, 6, 204, nil); err != nil {
+	if err := sqlitestore.Complete(ctx, sender, claim, 6, status, nil); err != nil {
 		return Result{}, err
 	}
 	snapshot, err := sqlitestore.GetSnapshot(ctx, sender, deliveryID)
@@ -98,40 +130,46 @@ func Run(ctx context.Context, executable, checkpoint string) (Result, error) {
 	}
 	result := Result{Checkpoint: checkpoint, Killed: true, Recovered: recovered == 1,
 		Requests: requests, Shipments: shipments}
-	result.Passed = result.Recovered && snapshot.Status == delivery.Delivered && requests == expectedRequests && shipments == 1
+	result.Passed = result.Recovered && snapshot.Status == delivery.Delivered &&
+		before == expectedRequests-1 && requests == expectedRequests && shipments == 1
 	return result, nil
 }
 
-func startAndKill(command *exec.Cmd, checkpointPath string) (string, error) {
-	var output []byte
-	if err := command.Start(); err != nil {
+func startAndKill(command *exec.Cmd, checkpoint string) (string, error) {
+	var output bytes.Buffer
+	command.Stderr = &output
+	ready, err := command.StdoutPipe()
+	if err != nil {
 		return "", err
 	}
-	deadline := time.NewTimer(5 * time.Second)
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer deadline.Stop()
-	defer ticker.Stop()
-	for {
-		select {
-		case <-deadline.C:
-			_ = command.Process.Kill()
-			_ = command.Wait()
-			return string(output), errors.New("checkpoint timeout")
-		case <-ticker.C:
-			if _, err := os.Stat(checkpointPath); err == nil {
-				if err := command.Process.Kill(); err != nil {
-					return string(output), err
-				}
-				if err := command.Wait(); err == nil {
-					return string(output), errors.New("killed child exited successfully")
-				}
-				return string(output), nil
-			}
-		}
+	if err := command.Start(); err != nil {
+		ready.Close()
+		return "", err
 	}
+	scanner := bufio.NewScanner(ready)
+	reached := scanner.Scan() && scanner.Text() == checkpoint
+	killErr := command.Process.Kill()
+	waitErr := command.Wait()
+	if !reached {
+		return output.String(), errors.New("worker did not reach " + checkpoint)
+	}
+	if killErr != nil {
+		return output.String(), killErr
+	}
+	if waitErr == nil {
+		return output.String(), errors.New("killed child exited successfully")
+	}
+	return output.String(), nil
 }
 
-func Child(ctx context.Context, senderPath, receiverPath, deliveryID, checkpoint, readyPath string) error {
+func send(ctx context.Context, claim delivery.Claim) (int, error) {
+	return transport.NewClient(2*time.Second).Send(ctx, claim.Route, claim.DeliveryID, claim.Payload)
+}
+
+func Child(ctx context.Context, senderPath, deliveryID, checkpoint string) error {
+	if checkpoint != "claim-before-send" && checkpoint != "effect-before-finalize" {
+		return fmt.Errorf("unknown checkpoint %q", checkpoint)
+	}
 	sender, err := sqlitestore.Open(senderPath)
 	if err != nil {
 		return err
@@ -142,19 +180,15 @@ func Child(ctx context.Context, senderPath, receiverPath, deliveryID, checkpoint
 		return err
 	}
 	if checkpoint == "effect-before-finalize" {
-		receiver, err := sqlitestore.Open(receiverPath)
+		status, err := send(ctx, claim)
 		if err != nil {
 			return err
 		}
-		if err := sqlitestore.ApplyReceiverEffect(ctx, receiver, deliveryID, claim.Payload); err != nil {
-			receiver.Close()
-			return err
-		}
-		if err := receiver.Close(); err != nil {
-			return err
+		if status != http.StatusNoContent {
+			return fmt.Errorf("receiver did not confirm its commit: HTTP %d", status)
 		}
 	}
-	if err := os.WriteFile(readyPath, []byte(checkpoint), 0o600); err != nil {
+	if _, err := fmt.Fprintln(os.Stdout, checkpoint); err != nil {
 		return err
 	}
 	waitCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)

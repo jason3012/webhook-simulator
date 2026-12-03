@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"time"
 )
@@ -29,6 +30,10 @@ func (client *Client) Send(ctx context.Context, route, deliveryID, payload strin
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, route, bytes.NewBufferString(payload))
 	if err != nil {
 		return 0, err
+	}
+	ip := net.ParseIP(request.URL.Hostname())
+	if request.URL.Scheme != "http" || !ip.IsLoopback() || request.URL.User != nil {
+		return 0, fmt.Errorf("fixture routes must use loopback HTTP")
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Webhook-Delivery-ID", deliveryID)

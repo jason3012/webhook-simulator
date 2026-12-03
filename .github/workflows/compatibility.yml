@@ -39,3 +39,9 @@ jobs:
           ./hookshift spike response-loss
       - name: Build CGO-free candidate archives
         run: VERSION=0.0.0-spike sh scripts/build-archives.sh
+      - name: Run the packaged binary natively
+        shell: bash
+        run: |
+          target="$(go env GOOS)_$(go env GOARCH)"
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          VERSION=0.0.0-spike sh scripts/verify-archive.sh "dist/hookshift_0.0.0-spike_${target}.tar.gz"
