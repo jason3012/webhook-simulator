@@ -21,6 +21,8 @@ The verifier extracts into a path containing spaces, runs the archived binary's 
 
 The maintainer publishes the draft after reviewing third-party notices, signing policy, and clean-machine download evidence.
 
+Use the [release validation record](release-validation.md) to capture clean-machine trust and offline install results, as well as first-time player observations.
+
 The release security gate is:
 
 ```sh

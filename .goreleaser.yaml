@@ -2,6 +2,10 @@ version: 2
 
 project_name: hookshift
 
+before:
+  hooks:
+    - sh scripts/collect-notices.sh .release-notices
+
 builds:
   - id: hookshift
     main: ./cmd/hookshift
@@ -28,6 +32,9 @@ archives:
       - README.md
       - LICENSE
       - THIRD_PARTY_NOTICES.md
+      - src: .release-notices/*
+        dst: notices
+        strip_parent: true
 
 checksum:
   name_template: SHA256SUMS

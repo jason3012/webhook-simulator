@@ -14,6 +14,7 @@ build_archive() {
     -trimpath -ldflags "-s -w -X main.version=$version" \
     -o "$work/hookshift" ./cmd/hookshift
   cp README.md LICENSE THIRD_PARTY_NOTICES.md "$work/"
+  sh scripts/collect-notices.sh "$work/notices"
   tar -C "$dist" -czf "$work.tar.gz" "$(basename "$work")"
   rm -r "$work"
 }
