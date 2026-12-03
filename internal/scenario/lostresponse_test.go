@@ -5,6 +5,16 @@ import (
 	"testing"
 )
 
+func TestTutorialSendsOneConfirmedOrder(t *testing.T) {
+	result, err := VerifyTutorial(context.Background(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Passed || result.Requests != 1 || result.Shipments != 1 {
+		t.Fatalf("tutorial result = %+v", result)
+	}
+}
+
 func TestLostResponseStableRetry(t *testing.T) {
 	result, err := VerifyLostResponse(context.Background(), 42, "stable-retry", "")
 	if err != nil {

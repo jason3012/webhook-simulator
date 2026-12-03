@@ -51,7 +51,19 @@ type run struct {
 }
 
 func VerifyLostResponse(ctx context.Context, seed int64, path, stateDir string) (Verification, error) {
-	runtime, err := startRun(stateDir)
+	return runOrder(ctx, seed, stateDir, false, func(delivery.Snapshot) (string, error) { return path, nil })
+}
+
+func PlayLostResponse(ctx context.Context, seed int64, choose func(delivery.Snapshot) (string, error)) (Verification, error) {
+	return runOrder(ctx, seed, "", false, choose)
+}
+
+func VerifyTutorial(ctx context.Context, seed int64) (Verification, error) {
+	return runOrder(ctx, seed, "", true, func(delivery.Snapshot) (string, error) { return "tutorial", nil })
+}
+
+func runOrder(ctx context.Context, seed int64, stateDir string, tutorial bool, choose func(delivery.Snapshot) (string, error)) (Verification, error) {
+	runtime, err := startRun(stateDir, !tutorial)
 	if err != nil {
 		return Verification{}, err
 	}
@@ -66,8 +78,13 @@ func VerifyLostResponse(ctx context.Context, seed int64, path, stateDir string) 
 	if err != nil {
 		return Verification{}, err
 	}
+	path, err := choose(primary)
+	if err != nil {
+		return Verification{}, err
+	}
 	deliveryIDs := []string{primaryID}
 	switch path {
+	case "tutorial":
 	case "stable-retry", "success", "":
 		primary, err = runtime.attempt(ctx, primaryID, 1)
 	case "fresh-event":
@@ -107,7 +124,15 @@ func VerifyLostResponse(ctx context.Context, seed int64, path, stateDir string) 
 		Receipts:      receipts,
 		Shipments:     shipments,
 	}
-	if path == "fresh-event" {
+	if tutorial {
+		result.Scenario = "tutorial"
+		result.Assertions = []Assertion{
+			assert("receiver requests", 1, requests),
+			assert("receiver receipts", 1, receipts),
+			assert("shipments", 1, shipments),
+			assert("sender delivered", 1, boolInt(primary.Status == delivery.Delivered)),
+		}
+	} else if path == "fresh-event" {
 		result.Assertions = []Assertion{
 			assert("delivery IDs", 2, len(deliveryIDs)),
 			assert("unique business effects", 1, shipments),
@@ -139,7 +164,7 @@ func boolInt(value bool) int {
 	return 0
 }
 
-func startRun(stateDir string) (*run, error) {
+func startRun(stateDir string, dropFirstResponse bool) (*run, error) {
 	dir := stateDir
 	temporary := false
 	var err error
@@ -168,7 +193,7 @@ func startRun(stateDir string) (*run, error) {
 		return nil, err
 	}
 	receiver := fixture.NewScenarioReceiver(receiverDB)
-	server := &http.Server{Handler: receiver.Handler(), ReadHeaderTimeout: time.Second}
+	server := &http.Server{Handler: receiver.Handler(dropFirstResponse), ReadHeaderTimeout: time.Second}
 	go func() {
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			fmt.Fprintln(os.Stderr, "hookshift fixture:", serveErr)

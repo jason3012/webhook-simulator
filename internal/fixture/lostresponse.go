@@ -20,7 +20,7 @@ func NewScenarioReceiver(db *sql.DB) *ScenarioReceiver {
 	return &ScenarioReceiver{db: db, aborted: make(map[string]bool)}
 }
 
-func (receiver *ScenarioReceiver) Handler() http.Handler {
+func (receiver *ScenarioReceiver) Handler(dropFirstResponse bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 		if err != nil {
@@ -40,7 +40,7 @@ func (receiver *ScenarioReceiver) Handler() http.Handler {
 		abort := !receiver.aborted[deliveryID]
 		receiver.aborted[deliveryID] = true
 		receiver.mu.Unlock()
-		if abort {
+		if abort && dropFirstResponse {
 			panic(http.ErrAbortHandler)
 		}
 		w.WriteHeader(http.StatusNoContent)

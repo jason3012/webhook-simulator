@@ -16,7 +16,7 @@ The verifier extracts into a path containing spaces, runs the archived binary's 
 | Target | Status before a published tag |
 |---|---|
 | macOS arm64 | Locally verified archive on the Phase 4 machine. The unsigned archive may trigger macOS download trust warnings; signing and notarization are not configured. |
-| Linux amd64 | CGO-free archive builds. Native GitHub evidence is required before claiming support; current compatibility jobs are queued. |
+| Linux amd64 | CGO-free archive passed native Ubuntu CI smoke checks. Clean-machine download checks remain open. |
 | macOS amd64, Linux arm64, Windows | Unverified and not included in the release configuration. |
 
 Publishing remains an explicit maintainer action: review third-party notices, confirm native jobs, choose signing/notarization policy, then create and push a version tag. Do not describe an unsigned or untested target as supported.

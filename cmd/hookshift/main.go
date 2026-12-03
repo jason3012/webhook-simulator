@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/jason3012/webhook-simulator/internal/crash"
+	"github.com/jason3012/webhook-simulator/internal/delivery"
 	"github.com/jason3012/webhook-simulator/internal/progress"
 	"github.com/jason3012/webhook-simulator/internal/scenario"
 	"github.com/jason3012/webhook-simulator/internal/spike"
@@ -52,14 +55,29 @@ func run(arguments []string) int {
 		printHelp()
 		return 0
 	}
+	if len(arguments) != 0 {
+		fmt.Fprintln(os.Stderr, "Unknown command. Run hookshift --help.")
+		return 2
+	}
+	if !term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(os.Stdout.Fd()) || os.Getenv("TERM") == "dumb" {
+		fmt.Println("Run hookshift in an interactive terminal, or use hookshift verify all --plain.")
+		return 0
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-	}()
-	if err := tui.Run(os.Stdin, os.Stdout); err != nil {
+	_, noColor := os.LookupEnv("NO_COLOR")
+	missions := append([]string{"tutorial"}, scenario.CampaignIncidents...)
+	selected, err := tui.Pick(ctx, os.Stdin, os.Stdout, missions, noColor)
+	interrupted := ctx.Err() != nil
+	stop()
+	if interrupted {
+		return 0
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "hookshift: %v\n", err)
 		return 3
+	}
+	if selected != "" {
+		return runPlay([]string{selected})
 	}
 	return 0
 }
@@ -201,40 +219,40 @@ func runPlay(arguments []string) int {
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return 2
 	}
-	if arguments[0] == "tutorial" {
-		fmt.Println("HOOKSHIFT TUTORIAL\n\nSubmit an order, inspect its delivery, and confirm one shipment.\nPress Enter to dispatch the tutorial order.")
-		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
-		result, err := scenario.VerifyLostResponse(context.Background(), *seed, "stable-retry", "")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "hookshift:", err)
-			return 3
+	reader := bufio.NewReader(os.Stdin)
+	ctx := context.Background()
+	var result scenario.Verification
+	var err error
+	switch arguments[0] {
+	case "tutorial":
+		fmt.Println("HOOKSHIFT TUTORIAL\n\nFollow an order from the queue to Shipping.\nPress Enter to dispatch one order, or q to quit.")
+		if choice, readErr := reader.ReadString('\n'); readErr != nil || strings.TrimSpace(choice) != "" {
+			return 0
 		}
-		printDebrief(result)
-		return boolExit(result.Passed)
-	}
-	if arguments[0] != "lost-response" {
-		result, err := scenario.VerifyCampaign(context.Background(), arguments[0], *seed, "canonical")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "hookshift:", err)
+		result, err = scenario.VerifyTutorial(ctx, *seed)
+	case "lost-response":
+		fmt.Println("LOST RESPONSE\n\nRecover the order without creating a duplicate shipment.")
+		result, err = scenario.PlayLostResponse(ctx, *seed, func(snapshot delivery.Snapshot) (string, error) {
+			fmt.Printf("\nOrder -> Sender [%s] -> Shipping [no acknowledgement]\n", snapshot.Status)
+			fmt.Printf("Delivery %s, attempts %d\n", snapshot.DeliveryID, snapshot.Attempts)
+			return chooseRoute(reader, "Wait for the original delivery to retry", "Publish a fresh event", "stable-retry", "fresh-event")
+		})
+	default:
+		decision, ok := campaignChoices[arguments[0]]
+		if !ok {
+			fmt.Fprintln(os.Stderr, "Unknown mission. Run hookshift list.")
 			return 2
 		}
-		fmt.Printf("%s\n\nCanonical preview route: inspect the evidence, advance logical time, and preserve healthy work.\n\n", strings.ToUpper(strings.ReplaceAll(arguments[0], "-", " ")))
-		printDebrief(result)
-		if result.Passed && *progressPath != "" {
-			if err := progress.MarkComplete(*progressPath, arguments[0]); err != nil {
-				fmt.Fprintln(os.Stderr, "hookshift progress:", err)
-				return 3
-			}
+		fmt.Printf("%s\n\n%s\n", strings.ToUpper(strings.ReplaceAll(arguments[0], "-", " ")), decision[0])
+		var path string
+		path, err = chooseRoute(reader, decision[1], decision[2], "canonical", "losing")
+		if err == nil {
+			result, err = scenario.VerifyCampaign(ctx, arguments[0], *seed, path)
 		}
-		return boolExit(result.Passed)
 	}
-	fmt.Println("LOST RESPONSE\n\nShipping committed the shipment, but the sender saw the connection close.\nThe original delivery is waiting to retry.\n\n[r] replay the stable delivery  [f] publish a fresh event")
-	choice, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	path := "stable-retry"
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(choice)), "f") {
-		path = "fresh-event"
+	if err == io.EOF {
+		return 0
 	}
-	result, err := scenario.VerifyLostResponse(context.Background(), *seed, path, "")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "hookshift:", err)
 		return 3
@@ -247,6 +265,40 @@ func runPlay(arguments []string) int {
 		}
 	}
 	return boolExit(result.Passed)
+}
+
+func chooseRoute(reader *bufio.Reader, first, second, firstPath, secondPath string) (string, error) {
+	fmt.Printf("\n[1] %s\n[2] %s\n[q] Quit\n", first, second)
+	for {
+		choice, err := reader.ReadString('\n')
+		if err != nil {
+			return "", err
+		}
+		switch strings.ToLower(strings.TrimSpace(choice)) {
+		case "1", "r":
+			return firstPath, nil
+		case "2", "f":
+			return secondPath, nil
+		case "q":
+			return "", io.EOF
+		default:
+			fmt.Println("Choose 1, 2, or q.")
+		}
+	}
+}
+
+var campaignChoices = map[string][3]string{
+	"receiver-offline":   {"Shipping is refusing connections. The carrier expects to restore service after the next failed attempt.", "Preserve another retry for restoration", "Use up the remaining retries before restoration"},
+	"broken-destination": {"Shipping returned HTTP 404 for its configured route.", "Repair the route and reopen the existing delivery", "Leave the failed order terminal"},
+	"worker-crash":       {"A worker disappeared after claiming a delivery.", "Advance past expiry and assign a replacement", "Leave the claim with the missing worker"},
+	"stale-worker":       {"Worker A is late and its lease has expired.", "Let a new worker claim and finish the order", "Keep the original worker assigned"},
+	"replay-race":        {"A delivery already exists for this order.", "Replay the existing delivery", "Replay it and submit a fresh order"},
+	"rate-limit":         {"Shipping returned HTTP 429. The sender has a destination cooldown.", "Wait until the cooldown expires and retry", "Stop before the retry becomes eligible"},
+	"slow-destination":   {"Shipping is holding a worker while an Inventory order is ready.", "Assign a spare worker to Inventory", "Leave Inventory waiting"},
+	"partial-fanout":     {"Inventory succeeded, but Shipping still needs delivery.", "Replay only Shipping", "Leave Shipping unrepaired"},
+	"poisonous-event":    {"An invalid payload was quarantined after HTTP 422.", "Submit a corrected payload and retain the audit record", "Leave the order without a correction"},
+	"ordered-state":      {"Inventory rejected version 2 because version 1 is missing.", "Apply version 1, then reopen version 2", "Leave version 2 terminal"},
+	"retry-storm":        {"A Shipping backlog competes with an Inventory order.", "Dispatch Inventory before draining the backlog", "Leave Inventory queued with the backlog"},
 }
 
 func runSandbox(arguments []string) int {
@@ -283,7 +335,7 @@ func printDebrief(result scenario.Verification) {
 	if !result.Passed {
 		verdict = "FAIL"
 	}
-	fmt.Printf("HOOKSHIFT DEBRIEF — %s\npath: %s\nrequests: %d  receipts: %d  shipments: %d\n", verdict, result.Path, result.Requests, result.Receipts, result.Shipments)
+	fmt.Printf("HOOKSHIFT DEBRIEF - %s\npath: %s\nrequests: %d  receipts: %d  shipments: %d\n", verdict, result.Path, result.Requests, result.Receipts, result.Shipments)
 	for _, delivery := range result.Deliveries {
 		fmt.Printf("delivery %s: %s after %d attempt(s)\n", delivery.DeliveryID, delivery.Status, delivery.Attempts)
 	}
@@ -402,7 +454,7 @@ func printHelp() {
 	fmt.Println(`hookshift - a playable webhook incident lab
 
 Usage:
-  hookshift                         open the terminal compatibility screen
+  hookshift                         open the terminal mission picker
   hookshift play lost-response --seed 42
   hookshift sandbox --seed 42 --events 5 --destinations 2
   hookshift list --json

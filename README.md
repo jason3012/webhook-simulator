@@ -6,6 +6,7 @@ The project is being built in the acceptance-gated phases recorded in [BUILD_PHA
 
 ```sh
 go build -o hookshift ./cmd/hookshift
+./hookshift
 ./hookshift list --json
 ./hookshift verify lost-response --seed 42 --json
 ./hookshift verify lost-response --seed 42 --path fresh-event --plain
@@ -17,7 +18,6 @@ go build -o hookshift ./cmd/hookshift
 ./hookshift sandbox --seed 42 --events 5 --destinations 2 --json
 ./hookshift spike concurrent-writers
 ./hookshift spike response-loss
-./hookshift
 ```
 
 Run the tests with `go test ./...` and build the first candidate archives with `sh scripts/build-archives.sh`.
