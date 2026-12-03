@@ -1,6 +1,6 @@
 # Release process and support evidence
 
-Hookshift is prepared for tagged releases but no release is published automatically without pushing a `v*` tag. The tag workflow tests the exact source and runs GoReleaser with actions pinned by full commit SHA. It builds CGO-free `hookshift_<version>_<os>_<arch>.tar.gz` archives and a `SHA256SUMS` manifest.
+The tag workflow tests the tagged source and uses GoReleaser to build CGO-free `hookshift_<version>_<os>_<arch>.tar.gz` archives and a `SHA256SUMS` manifest. Native macOS and Linux jobs download and run those exact candidates. The Linux job enables only loopback in its network namespace and runs the binary as the runner user. When both jobs pass, the workflow attaches the same verified files to a draft GitHub Release.
 
 Local candidate build and verification:
 
@@ -19,7 +19,7 @@ The verifier extracts into a path containing spaces, runs the archived binary's 
 | Linux amd64 | CGO-free archive passed native Ubuntu CI smoke checks. Clean-machine download checks remain open. |
 | macOS amd64, Linux arm64, Windows | Unverified and not included in the release configuration. |
 
-Publishing remains an explicit maintainer action: review third-party notices, confirm native jobs, choose signing/notarization policy, then create and push a version tag. Do not describe an unsigned or untested target as supported.
+The maintainer publishes the draft after reviewing third-party notices, signing policy, and clean-machine download evidence.
 
 The release security gate is:
 
