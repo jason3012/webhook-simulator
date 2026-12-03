@@ -48,6 +48,7 @@ type run struct {
 	client    *transport.Client
 	dir       string
 	temporary bool
+	shipping  shippingBarrier
 }
 
 func VerifyLostResponse(ctx context.Context, seed int64, path, stateDir string) (Verification, error) {
@@ -213,6 +214,10 @@ func (runtime *run) attempt(ctx context.Context, deliveryID string, tick int64) 
 	if err != nil {
 		return delivery.Snapshot{}, err
 	}
+	return runtime.sendClaim(ctx, claim, tick)
+}
+
+func (runtime *run) sendClaim(ctx context.Context, claim delivery.Claim, tick int64) (delivery.Snapshot, error) {
 	status, retryAfter, sendErr := runtime.client.SendWithRetryAfter(ctx, claim.Route, claim.DeliveryID, claim.Payload)
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(tick) * time.Second)
 	if err := sqlitestore.CompleteWithCooldown(ctx, runtime.sender, claim, tick, status, sendErr, delivery.RetryAfter(retryAfter, now)); err != nil {

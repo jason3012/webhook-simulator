@@ -2,12 +2,9 @@ package scenario
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
+	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 
 	"github.com/jason3012/webhook-simulator/internal/delivery"
@@ -39,16 +36,18 @@ func VerifyCampaign(ctx context.Context, incident string, seed int64, path strin
 		}
 		return VerifyLostResponse(ctx, seed, path, "")
 	case "receiver-offline":
+		if path == "connection-refused" {
+			return campaignConnectionRefused(ctx, seed)
+		}
 		return campaignOffline(ctx, seed, path == "losing")
 	case "broken-destination":
 		return campaignBrokenRoute(ctx, seed, path == "losing")
 	case "partial-fanout":
 		return verifyPartialFanout(ctx, seed, path == "losing")
-	case "stale-worker", "rate-limit":
-		if path == "losing" {
-			return verifyCampaignState(ctx, incident, seed, true)
-		}
-		return VerifyPreview(ctx, incident, seed)
+	case "stale-worker":
+		return verifyStaleWorker(ctx, seed, path == "losing")
+	case "rate-limit":
+		return verifyRateLimit(ctx, seed, path == "losing")
 	case "worker-crash", "replay-race",
 		"slow-destination", "poisonous-event", "ordered-state", "retry-storm":
 		return verifyCampaignState(ctx, incident, seed, path == "losing")
@@ -57,42 +56,81 @@ func VerifyCampaign(ctx context.Context, incident string, seed int64, path strin
 	}
 }
 
-func verifyCampaignState(ctx context.Context, incident string, seed int64, losing bool) (Verification, error) {
-	db, cleanup, err := campaignDB()
+func campaignConnectionRefused(ctx context.Context, seed int64) (Verification, error) {
+	runtime, err := startRun("", false)
 	if err != nil {
 		return Verification{}, err
 	}
-	defer cleanup()
+	defer runtime.close()
+	reservation, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return Verification{}, err
+	}
+	address := reservation.Addr().String()
+	if err := reservation.Close(); err != nil {
+		return Verification{}, err
+	}
+	id, err := sqlitestore.Publish(ctx, runtime.sender, eventID(seed), `{}`, "shipping", "http://"+address+"/shipping", 0, 3)
+	if err != nil {
+		return Verification{}, err
+	}
+	failed, err := runtime.attempt(ctx, id, 0)
+	if err != nil {
+		return Verification{}, err
+	}
+	var transportFailure int
+	err = runtime.sender.QueryRowContext(ctx, "SELECT COUNT(*) FROM attempts WHERE delivery_id = ? AND http_status IS NULL AND disposition = 'retryable'", id).Scan(&transportFailure)
+	if err != nil {
+		return Verification{}, err
+	}
+	restored, err := net.Listen("tcp4", address)
+	if err != nil {
+		return Verification{}, err
+	}
+	defer restored.Close()
+	go runtime.server.Serve(restored)
+	snapshot, err := runtime.attempt(ctx, id, 1)
+	if err != nil {
+		return Verification{}, err
+	}
+	result, err := runtime.verifyReceiver(ctx, "receiver-offline", seed, false, []delivery.Snapshot{snapshot}, 1, 1,
+		assert("transport attempt failed without HTTP response", 1, transportFailure),
+		assert("original delivery waited and then shipped", 1, boolInt(failed.Status == delivery.RetryWait && snapshot.Status == delivery.Delivered)))
+	result.Path = "connection-refused"
+	return result, err
+}
+
+func verifyCampaignState(ctx context.Context, incident string, seed int64, losing bool) (Verification, error) {
+	runtime, err := startCampaignReceiver(incident)
+	if err != nil {
+		return Verification{}, err
+	}
+	defer runtime.close()
 	var snapshots []delivery.Snapshot
 	var assertions []Assertion
 	switch incident {
 	case "worker-crash":
-		snapshots, assertions, err = campaignWorkerCrash(ctx, db, seed, losing)
-	case "stale-worker":
-		snapshots, assertions, err = campaignStaleLosing(ctx, db, seed)
+		snapshots, assertions, err = campaignWorkerCrash(ctx, runtime, seed, losing)
 	case "replay-race":
-		snapshots, assertions, err = campaignReplayRace(ctx, db, seed, losing)
-	case "rate-limit":
-		snapshots, assertions, err = campaignRateLosing(ctx, db, seed)
+		snapshots, assertions, err = campaignReplayRace(ctx, runtime, seed, losing)
 	case "slow-destination":
-		snapshots, assertions, err = campaignSlowDestination(ctx, db, seed, losing)
+		snapshots, assertions, err = campaignSlowDestination(ctx, runtime, seed, losing)
 	case "poisonous-event":
-		snapshots, assertions, err = campaignPoison(ctx, db, seed, losing)
+		snapshots, assertions, err = campaignPoison(ctx, runtime, seed, losing)
 	case "ordered-state":
-		snapshots, assertions, err = campaignOrdered(ctx, db, seed, losing)
+		snapshots, assertions, err = campaignOrdered(ctx, runtime, seed, losing)
 	case "retry-storm":
-		snapshots, assertions, err = campaignStorm(ctx, db, seed, losing)
+		snapshots, assertions, err = campaignStorm(ctx, runtime, seed, losing)
 	}
 	if err != nil {
 		return Verification{}, err
 	}
-	path := "canonical"
-	if losing {
-		path = "losing"
+	expected := map[string][2]int{
+		"worker-crash": {1, 1}, "replay-race": {1, 1}, "slow-destination": {2, 2},
+		"poisonous-event": {2, 1}, "ordered-state": {3, 2}, "retry-storm": {11, 6},
 	}
-	result := previewResult(incident, seed, snapshots, assertions)
-	result.Path = path
-	return result, nil
+	counts := expected[incident]
+	return runtime.verifyReceiver(ctx, incident, seed, losing, snapshots, counts[0], counts[1], assertions...)
 }
 
 func campaignOffline(ctx context.Context, seed int64, losing bool) (Verification, error) {
@@ -176,8 +214,9 @@ func campaignBrokenRoute(ctx context.Context, seed int64, losing bool) (Verifica
 		assert("original HTTP status preserved", http.StatusNotFound, firstStatus))
 }
 
-func campaignWorkerCrash(ctx context.Context, db *sql.DB, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
-	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", "fixture://shipping", 0, 3)
+func campaignWorkerCrash(ctx context.Context, runtime *run, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
+	db := runtime.sender
+	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", runtime.route("/shipping"), 0, 3)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -188,11 +227,7 @@ func campaignWorkerCrash(ctx context.Context, db *sql.DB, seed int64, losing boo
 		if _, err := sqlitestore.RecoverExpired(ctx, db, 6); err != nil {
 			return nil, nil, err
 		}
-		claim, err := sqlitestore.ClaimDelivery(ctx, db, id, "worker-b", 6, 5)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := sqlitestore.Complete(ctx, db, claim, 6, 204, nil); err != nil {
+		if _, err := runtime.attempt(ctx, id, 6); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -200,22 +235,26 @@ func campaignWorkerCrash(ctx context.Context, db *sql.DB, seed int64, losing boo
 	return []delivery.Snapshot{snapshot}, []Assertion{assert("replacement delivered persisted claim", 1, boolInt(snapshot.Status == delivery.Delivered))}, err
 }
 
-func campaignReplayRace(ctx context.Context, db *sql.DB, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
-	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", "fixture://shipping", 5, 3)
+func campaignReplayRace(ctx context.Context, runtime *run, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
+	db := runtime.sender
+	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", runtime.route("/shipping"), 5, 3)
 	if err != nil {
 		return nil, nil, err
 	}
-	_, _ = sqlitestore.ReplayNow(ctx, db, id, 0)
-	_, _ = sqlitestore.ReplayNow(ctx, db, id, 0)
-	claim, err := sqlitestore.ClaimDelivery(ctx, db, id, "worker", 0, 5)
-	if err != nil {
-		return nil, nil, err
+	for range 2 {
+		if _, err := sqlitestore.ReplayNow(ctx, db, id, 0); err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := sqlitestore.Complete(ctx, db, claim, 0, 204, nil); err != nil {
+	if _, err := runtime.attempt(ctx, id, 0); err != nil {
 		return nil, nil, err
 	}
 	if losing {
-		if _, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-fresh", `{}`, "shipping", "fixture://shipping", 0, 3); err != nil {
+		fresh, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-fresh", `{}`, "shipping", runtime.route("/shipping"), 0, 3)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err := runtime.attempt(ctx, fresh, 0); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -223,12 +262,13 @@ func campaignReplayRace(ctx context.Context, db *sql.DB, seed int64, losing bool
 	return snapshots, []Assertion{assert("one logical delivery", 1, len(snapshots)), assert("one reserved attempt", 1, snapshots[0].Attempts)}, err
 }
 
-func campaignSlowDestination(ctx context.Context, db *sql.DB, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
-	shipping, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-shipping", `{}`, "shipping", "fixture://slow", 0, 3)
+func campaignSlowDestination(ctx context.Context, runtime *run, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
+	db := runtime.sender
+	shipping, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-shipping", `{}`, "shipping", runtime.route("/shipping"), 0, 3)
 	if err != nil {
 		return nil, nil, err
 	}
-	inventory, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-inventory", `{}`, "inventory", "fixture://inventory", 0, 3)
+	inventory, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-inventory", `{}`, "inventory", runtime.route("/inventory"), 0, 3)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -236,17 +276,12 @@ func campaignSlowDestination(ctx context.Context, db *sql.DB, seed int64, losing
 	if err != nil {
 		return nil, nil, err
 	}
-	if !losing {
-		inventoryClaim, err := sqlitestore.ClaimDelivery(ctx, db, inventory, "worker-b", 0, 5)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := sqlitestore.Complete(ctx, db, inventoryClaim, 0, 204, nil); err != nil {
-			return nil, nil, err
-		}
-		if err := sqlitestore.Complete(ctx, db, shippingClaim, 4, 204, nil); err != nil {
-			return nil, nil, err
-		}
+	healthyID := inventory
+	if losing {
+		healthyID = ""
+	}
+	if err := runtime.runWhileShippingBlocked(ctx, shippingClaim, healthyID); err != nil {
+		return nil, nil, err
 	}
 	snapshots, err := sqlitestore.ListSnapshots(ctx, db)
 	inventoryDelivered := 0
@@ -258,31 +293,24 @@ func campaignSlowDestination(ctx context.Context, db *sql.DB, seed int64, losing
 	return snapshots, []Assertion{assert("healthy destination met lag bound", 1, inventoryDelivered)}, err
 }
 
-func campaignPoison(ctx context.Context, db *sql.DB, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
-	original, err := sqlitestore.Publish(ctx, db, eventID(seed), `{"schema":0}`, "shipping", "fixture://shipping", 0, 3)
+func campaignPoison(ctx context.Context, runtime *run, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
+	db := runtime.sender
+	original, err := sqlitestore.Publish(ctx, db, eventID(seed), `{"schema":0}`, "shipping", runtime.route("/shipping"), 0, 3)
 	if err != nil {
 		return nil, nil, err
 	}
-	claim, err := sqlitestore.ClaimDelivery(ctx, db, original, "worker", 0, 5)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := sqlitestore.Complete(ctx, db, claim, 0, 422, nil); err != nil {
+	if _, err := runtime.attempt(ctx, original, 0); err != nil {
 		return nil, nil, err
 	}
 	if _, err := sqlitestore.Quarantine(ctx, db, original, "unsupported schema"); err != nil {
 		return nil, nil, err
 	}
 	if !losing {
-		corrected, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-corrected", `{"schema":1}`, "shipping", "fixture://shipping", 1, 3)
+		corrected, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-corrected", `{"schema":1}`, "shipping", runtime.route("/shipping"), 1, 3)
 		if err != nil {
 			return nil, nil, err
 		}
-		claim, err = sqlitestore.ClaimDelivery(ctx, db, corrected, "worker", 1, 5)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := sqlitestore.Complete(ctx, db, claim, 1, 204, nil); err != nil {
+		if _, err := runtime.attempt(ctx, corrected, 1); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -298,38 +326,27 @@ func campaignPoison(ctx context.Context, db *sql.DB, seed int64, losing bool) ([
 	return snapshots, []Assertion{assert("invalid audit retained", 1, quarantined), assert("corrected event delivered", 1, delivered)}, err
 }
 
-func campaignOrdered(ctx context.Context, db *sql.DB, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
-	v2, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-v2", `{"version":2}`, "inventory", "fixture://inventory", 0, 3)
+func campaignOrdered(ctx context.Context, runtime *run, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
+	db := runtime.sender
+	v2, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-v2", `{"version":2}`, "inventory", runtime.route("/inventory"), 0, 3)
 	if err != nil {
 		return nil, nil, err
 	}
-	claim, err := sqlitestore.ClaimDelivery(ctx, db, v2, "worker", 0, 5)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := sqlitestore.Complete(ctx, db, claim, 0, 409, nil); err != nil {
+	if _, err := runtime.attempt(ctx, v2, 0); err != nil {
 		return nil, nil, err
 	}
 	if !losing {
-		v1, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-v1", `{"version":1}`, "inventory", "fixture://inventory", 1, 3)
+		v1, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-v1", `{"version":1}`, "inventory", runtime.route("/inventory"), 1, 3)
 		if err != nil {
 			return nil, nil, err
 		}
-		claim, err = sqlitestore.ClaimDelivery(ctx, db, v1, "worker", 1, 5)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := sqlitestore.Complete(ctx, db, claim, 1, 204, nil); err != nil {
+		if _, err := runtime.attempt(ctx, v1, 1); err != nil {
 			return nil, nil, err
 		}
 		if _, err := sqlitestore.ReopenTerminal(ctx, db, v2, 2); err != nil {
 			return nil, nil, err
 		}
-		claim, err = sqlitestore.ClaimDelivery(ctx, db, v2, "worker", 2, 5)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := sqlitestore.Complete(ctx, db, claim, 2, 204, nil); err != nil {
+		if _, err := runtime.attempt(ctx, v2, 2); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -341,85 +358,40 @@ func campaignOrdered(ctx context.Context, db *sql.DB, seed int64, losing bool) (
 	return snapshots, []Assertion{assert("ordered changes delivered", 2, delivered)}, err
 }
 
-func campaignStorm(ctx context.Context, db *sql.DB, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
-	var inventoryID string
-	for index := 0; index < 6; index++ {
-		destination := "shipping"
-		if index == 5 {
-			destination = "inventory"
-		}
-		id, err := sqlitestore.Publish(ctx, db, fmt.Sprintf("%s-%d", eventID(seed), index), `{}`, destination, "fixture://"+destination, 0, 3)
+func campaignStorm(ctx context.Context, runtime *run, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
+	db := runtime.sender
+	var shippingIDs []string
+	for i := range 5 {
+		id, err := sqlitestore.Publish(ctx, db, fmt.Sprintf("%s-%d", eventID(seed), i), `{}`, "shipping", runtime.route("/shipping"), 0, 3)
 		if err != nil {
 			return nil, nil, err
 		}
-		if destination == "inventory" {
-			inventoryID = id
+		shippingIDs = append(shippingIDs, id)
+		if _, err := runtime.attempt(ctx, id, 0); err != nil {
+			return nil, nil, err
 		}
 	}
+	inventory, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-inventory", `{}`, "inventory", runtime.route("/inventory"), 1, 3)
+	if err != nil {
+		return nil, nil, err
+	}
 	if !losing {
-		claim, err := sqlitestore.ClaimDelivery(ctx, db, inventoryID, "worker", 0, 5)
-		if err != nil {
+		if _, err := runtime.attempt(ctx, inventory, 1); err != nil {
 			return nil, nil, err
 		}
-		if err := sqlitestore.Complete(ctx, db, claim, 0, 204, nil); err != nil {
+	}
+	for _, id := range shippingIDs {
+		if _, err := runtime.attempt(ctx, id, 1); err != nil {
 			return nil, nil, err
-		}
-		for {
-			claim, err := sqlitestore.ClaimNext(ctx, db, "worker", 0, 5)
-			if errors.Is(err, delivery.ErrNoEligibleDelivery) {
-				break
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := sqlitestore.Complete(ctx, db, claim, 0, 204, nil); err != nil {
-				return nil, nil, err
-			}
 		}
 	}
 	snapshots, err := sqlitestore.ListSnapshots(ctx, db)
-	inventoryDelivered := 0
-	for _, snapshot := range snapshots {
-		if snapshot.DeliveryID == inventoryID && snapshot.Status == delivery.Delivered {
-			inventoryDelivered = 1
-		}
-	}
-	return snapshots, []Assertion{assert("healthy destination protected", 1, inventoryDelivered)}, err
-}
-
-func campaignStaleLosing(ctx context.Context, db *sql.DB, seed int64) ([]delivery.Snapshot, []Assertion, error) {
-	snapshots, assertions, err := campaignWorkerCrash(ctx, db, seed, true)
-	if err == nil {
-		assertions = []Assertion{assert("new owner success preserved", 1, boolInt(snapshots[0].Status == delivery.Delivered))}
-	}
-	return snapshots, assertions, err
-}
-
-func campaignRateLosing(ctx context.Context, db *sql.DB, seed int64) ([]delivery.Snapshot, []Assertion, error) {
-	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", "fixture://shipping", 0, 3)
 	if err != nil {
 		return nil, nil, err
 	}
-	claim, err := sqlitestore.ClaimDelivery(ctx, db, id, "worker", 0, 5)
-	if err != nil {
+	var firstEffect string
+	if err := runtime.receiver.QueryRowContext(ctx, "SELECT delivery_id FROM shipments ORDER BY rowid LIMIT 1").Scan(&firstEffect); err != nil {
 		return nil, nil, err
 	}
-	if err := sqlitestore.Complete(ctx, db, claim, 0, 429, nil); err != nil {
-		return nil, nil, err
-	}
-	snapshot, err := sqlitestore.GetSnapshot(ctx, db, id)
-	return []delivery.Snapshot{snapshot}, []Assertion{assert("cohort completed", 1, boolInt(snapshot.Status == delivery.Delivered))}, err
-}
-
-func campaignDB() (*sql.DB, func(), error) {
-	dir, err := os.MkdirTemp("", "hookshift-campaign-")
-	if err != nil {
-		return nil, nil, err
-	}
-	db, err := sqlitestore.Open(filepath.Join(dir, "sender.db"))
-	if err != nil {
-		os.RemoveAll(dir)
-		return nil, nil, err
-	}
-	return db, func() { db.Close(); os.RemoveAll(dir) }, nil
+	return snapshots, []Assertion{assert("healthy destination shipped first", 1, boolInt(firstEffect == inventory))}, nil
 }

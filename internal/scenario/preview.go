@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"sync/atomic"
 
@@ -18,9 +17,9 @@ import (
 func VerifyPreview(ctx context.Context, incident string, seed int64) (Verification, error) {
 	switch incident {
 	case "stale-worker":
-		return verifyStaleWorker(ctx, seed)
+		return verifyStaleWorker(ctx, seed, false)
 	case "rate-limit":
-		return verifyRateLimit(ctx, seed)
+		return verifyRateLimit(ctx, seed, false)
 	case "partial-fanout":
 		return verifyPartialFanout(ctx, seed, false)
 	default:
@@ -28,19 +27,37 @@ func VerifyPreview(ctx context.Context, incident string, seed int64) (Verificati
 	}
 }
 
-func verifyStaleWorker(ctx context.Context, seed int64) (Verification, error) {
-	db, cleanup, err := previewDB()
+func verifyStaleWorker(ctx context.Context, seed int64, losing bool) (Verification, error) {
+	var first atomic.Bool
+	runtime, err := startRouteIncident(func(*http.Request) int {
+		if !first.Swap(true) {
+			return http.StatusServiceUnavailable
+		}
+		return http.StatusNoContent
+	})
 	if err != nil {
 		return Verification{}, err
 	}
-	defer cleanup()
-	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", "fixture://shipping", 0, 3)
+	defer runtime.close()
+	db := runtime.sender
+	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", runtime.route("/shipping"), 0, 3)
 	if err != nil {
 		return Verification{}, err
 	}
 	workerA, err := sqlitestore.ClaimDelivery(ctx, db, id, "worker-a", 0, 5)
 	if err != nil {
 		return Verification{}, err
+	}
+	status, sendErr := runtime.client.Send(ctx, workerA.Route, workerA.DeliveryID, workerA.Payload)
+	if losing {
+		if err := sqlitestore.Complete(ctx, db, workerA, 0, status, sendErr); err != nil {
+			return Verification{}, err
+		}
+		snapshot, err := sqlitestore.GetSnapshot(ctx, db, id)
+		if err != nil {
+			return Verification{}, err
+		}
+		return runtime.verifyReceiver(ctx, "stale-worker", seed, true, []delivery.Snapshot{snapshot}, 2, 1)
 	}
 	recovered, err := sqlitestore.RecoverExpired(ctx, db, 6)
 	if err != nil {
@@ -50,10 +67,10 @@ func verifyStaleWorker(ctx context.Context, seed int64) (Verification, error) {
 	if err != nil {
 		return Verification{}, err
 	}
-	if err := sqlitestore.Complete(ctx, db, workerB, 6, 204, nil); err != nil {
+	if _, err := runtime.sendClaim(ctx, workerB, 6); err != nil {
 		return Verification{}, err
 	}
-	staleErr := sqlitestore.Complete(ctx, db, workerA, 6, 503, nil)
+	staleErr := sqlitestore.Complete(ctx, db, workerA, 6, status, sendErr)
 	snapshot, err := sqlitestore.GetSnapshot(ctx, db, id)
 	if err != nil {
 		return Verification{}, err
@@ -63,11 +80,12 @@ func verifyStaleWorker(ctx context.Context, seed int64) (Verification, error) {
 		assert("stale completion rejected", 1, boolInt(staleErr != nil)),
 		assert("new owner success preserved", 1, boolInt(snapshot.Status == delivery.Delivered)),
 		assert("attempt history", 2, snapshot.Attempts),
+		assert("original worker received HTTP 503", 503, status),
 	}
-	return previewResult("stale-worker", seed, []delivery.Snapshot{snapshot}, assertions), nil
+	return runtime.verifyReceiver(ctx, "stale-worker", seed, false, []delivery.Snapshot{snapshot}, 2, 1, assertions...)
 }
 
-func verifyRateLimit(ctx context.Context, seed int64) (Verification, error) {
+func verifyRateLimit(ctx context.Context, seed int64, losing bool) (Verification, error) {
 	var seen atomic.Bool
 	runtime, err := startRunWithReceiver("", func(db *sql.DB) http.Handler {
 		healthy := fixture.NewScenarioReceiver(db).Handler(false)
@@ -96,6 +114,10 @@ func verifyRateLimit(ctx context.Context, seed int64) (Verification, error) {
 	first, err := runtime.attempt(ctx, id, 0)
 	if err != nil {
 		return Verification{}, err
+	}
+	if losing {
+		return runtime.verifyReceiver(ctx, "rate-limit", seed, true, []delivery.Snapshot{first}, 2, 1,
+			assert("first attempt received HTTP 429", 1, boolInt(first.LastError == "HTTP 429")))
 	}
 	if err := runtime.sender.Close(); err != nil {
 		return Verification{}, err
@@ -191,23 +213,6 @@ func verifyPartialFanout(ctx context.Context, seed int64, losing bool) (Verifica
 		assert("shipping attempts", 2, shippingSnapshot.Attempts),
 		assert("Inventory HTTP requests", 1, inventoryRequests),
 		assert("both destinations delivered", 2, boolInt(shippingSnapshot.Status == delivery.Delivered)+boolInt(inventorySnapshot.Status == delivery.Delivered)))
-}
-
-func previewDB() (*sql.DB, func(), error) {
-	dir, err := os.MkdirTemp("", "hookshift-preview-")
-	if err != nil {
-		return nil, nil, err
-	}
-	db, err := sqlitestore.Open(filepath.Join(dir, "sender.db"))
-	if err != nil {
-		os.RemoveAll(dir)
-		return nil, nil, err
-	}
-	cleanup := func() {
-		db.Close()
-		os.RemoveAll(dir)
-	}
-	return db, cleanup, nil
 }
 
 func previewResult(incident string, seed int64, snapshots []delivery.Snapshot, assertions []Assertion) Verification {

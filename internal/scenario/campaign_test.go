@@ -39,6 +39,23 @@ func TestRouteIncidentsObserveReceiverActivity(t *testing.T) {
 		{"broken-destination", "losing", 1, 0},
 		{"partial-fanout", "canonical", 3, 2},
 		{"partial-fanout", "losing", 2, 1},
+		{"receiver-offline", "connection-refused", 1, 1},
+		{"worker-crash", "canonical", 1, 1},
+		{"worker-crash", "losing", 0, 0},
+		{"stale-worker", "canonical", 2, 1},
+		{"stale-worker", "losing", 1, 0},
+		{"replay-race", "canonical", 1, 1},
+		{"replay-race", "losing", 2, 2},
+		{"rate-limit", "canonical", 2, 1},
+		{"rate-limit", "losing", 1, 0},
+		{"slow-destination", "canonical", 2, 2},
+		{"slow-destination", "losing", 1, 1},
+		{"poisonous-event", "canonical", 2, 1},
+		{"poisonous-event", "losing", 1, 0},
+		{"ordered-state", "canonical", 3, 2},
+		{"ordered-state", "losing", 1, 0},
+		{"retry-storm", "canonical", 11, 6},
+		{"retry-storm", "losing", 10, 5},
 	} {
 		t.Run(test.incident+"/"+test.path, func(t *testing.T) {
 			result, err := VerifyCampaign(context.Background(), test.incident, 42, test.path)
