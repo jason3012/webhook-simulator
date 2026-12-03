@@ -165,6 +165,12 @@ func boolInt(value bool) int {
 }
 
 func startRun(stateDir string, dropFirstResponse bool) (*run, error) {
+	return startRunWithReceiver(stateDir, func(db *sql.DB) http.Handler {
+		return fixture.NewScenarioReceiver(db).Handler(dropFirstResponse)
+	})
+}
+
+func startRunWithReceiver(stateDir string, handler func(*sql.DB) http.Handler) (*run, error) {
 	dir := stateDir
 	temporary := false
 	var err error
@@ -192,8 +198,7 @@ func startRun(stateDir string, dropFirstResponse bool) (*run, error) {
 		receiverDB.Close()
 		return nil, err
 	}
-	receiver := fixture.NewScenarioReceiver(receiverDB)
-	server := &http.Server{Handler: receiver.Handler(dropFirstResponse), ReadHeaderTimeout: time.Second}
+	server := &http.Server{Handler: handler(receiverDB), ReadHeaderTimeout: time.Second}
 	go func() {
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			fmt.Fprintln(os.Stderr, "hookshift fixture:", serveErr)
@@ -208,8 +213,9 @@ func (runtime *run) attempt(ctx context.Context, deliveryID string, tick int64) 
 	if err != nil {
 		return delivery.Snapshot{}, err
 	}
-	status, sendErr := runtime.client.Send(ctx, claim.Route, claim.DeliveryID, claim.Payload)
-	if err := sqlitestore.Complete(ctx, runtime.sender, claim, tick, status, sendErr); err != nil {
+	status, retryAfter, sendErr := runtime.client.SendWithRetryAfter(ctx, claim.Route, claim.DeliveryID, claim.Payload)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(tick) * time.Second)
+	if err := sqlitestore.CompleteWithCooldown(ctx, runtime.sender, claim, tick, status, sendErr, delivery.RetryAfter(retryAfter, now)); err != nil {
 		return delivery.Snapshot{}, err
 	}
 	return sqlitestore.GetSnapshot(ctx, runtime.sender, claim.DeliveryID)

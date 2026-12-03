@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/jason3012/webhook-simulator/internal/delivery"
+	"github.com/jason3012/webhook-simulator/internal/fixture"
 	"github.com/jason3012/webhook-simulator/internal/sqlitestore"
 )
 
@@ -65,61 +68,75 @@ func verifyStaleWorker(ctx context.Context, seed int64) (Verification, error) {
 }
 
 func verifyRateLimit(ctx context.Context, seed int64) (Verification, error) {
-	dir, err := os.MkdirTemp("", "hookshift-rate-limit-")
+	var seen atomic.Bool
+	runtime, err := startRunWithReceiver("", func(db *sql.DB) http.Handler {
+		healthy := fixture.NewScenarioReceiver(db).Handler(false)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if seen.Swap(true) {
+				healthy.ServeHTTP(w, r)
+				return
+			}
+			if err := sqlitestore.JournalRejectedRequest(r.Context(), db, r.Header.Get("Webhook-Delivery-ID")); err != nil {
+				http.Error(w, "journal unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+	})
 	if err != nil {
 		return Verification{}, err
 	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "sender.db")
-	db, err := sqlitestore.Open(path)
+	defer runtime.close()
+	route := "http://" + runtime.listener.Addr().String() + "/shipping"
+	id, err := sqlitestore.Publish(ctx, runtime.sender, eventID(seed), `{}`, "shipping", route, 0, 3)
 	if err != nil {
 		return Verification{}, err
 	}
-	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", "fixture://shipping", 0, 3)
-	if err != nil {
-		db.Close()
-		return Verification{}, err
-	}
-	first, err := sqlitestore.ClaimDelivery(ctx, db, id, "worker", 0, 5)
-	if err == nil {
-		err = sqlitestore.Complete(ctx, db, first, 0, 429, nil)
-	}
-	if err == nil {
-		err = sqlitestore.ConfigureDestination(ctx, db, "shipping", 1, false, 5)
-	}
-	if closeErr := db.Close(); err == nil {
-		err = closeErr
-	}
+	first, err := runtime.attempt(ctx, id, 0)
 	if err != nil {
 		return Verification{}, err
 	}
-	db, err = sqlitestore.Open(path)
+	if err := runtime.sender.Close(); err != nil {
+		return Verification{}, err
+	}
+	db, err := sqlitestore.Open(filepath.Join(runtime.dir, "sender.db"))
 	if err != nil {
 		return Verification{}, err
 	}
-	defer db.Close()
+	runtime.sender = db
 	cooldown, err := sqlitestore.DestinationCooldown(ctx, db, "shipping")
 	if err != nil {
 		return Verification{}, err
 	}
-	_, earlyErr := sqlitestore.ClaimDelivery(ctx, db, id, "worker", 4, 5)
-	second, err := sqlitestore.ClaimDelivery(ctx, db, id, "worker", 5, 5)
+	if _, err := sqlitestore.ReplayNow(ctx, db, id, 4); err != nil {
+		return Verification{}, err
+	}
+	_, earlyErr := runtime.attempt(ctx, id, 4)
+	before, _, _, err := sqlitestore.ReceiverCounts(ctx, runtime.receiver)
 	if err != nil {
 		return Verification{}, err
 	}
-	if err := sqlitestore.Complete(ctx, db, second, 5, 204, nil); err != nil {
+	snapshot, err := runtime.attempt(ctx, id, 5)
+	if err != nil {
 		return Verification{}, err
 	}
-	snapshot, err := sqlitestore.GetSnapshot(ctx, db, id)
+	requests, receipts, shipments, err := sqlitestore.ReceiverCounts(ctx, runtime.receiver)
 	if err != nil {
 		return Verification{}, err
 	}
 	assertions := []Assertion{
+		assert("first attempt received HTTP 429", 1, boolInt(first.LastError == "HTTP 429")),
 		assert("cooldown persisted", 5, int(cooldown)),
 		assert("early claim blocked", 1, boolInt(errors.Is(earlyErr, delivery.ErrNoEligibleDelivery))),
+		assert("requests before cooldown expiry", 1, before),
 		assert("eligible claim delivered", 1, boolInt(snapshot.Status == delivery.Delivered)),
+		assert("receiver request count", 2, requests),
+		assert("one shipment", 1, shipments),
 	}
-	return previewResult("rate-limit", seed, []delivery.Snapshot{snapshot}, assertions), nil
+	result := previewResult("rate-limit", seed, []delivery.Snapshot{snapshot}, assertions)
+	result.Requests, result.Receipts, result.Shipments = requests, receipts, shipments
+	return result, nil
 }
 
 func verifyPartialFanout(ctx context.Context, seed int64) (Verification, error) {

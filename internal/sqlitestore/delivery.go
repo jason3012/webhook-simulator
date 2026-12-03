@@ -244,6 +244,10 @@ func boolInt(value bool) int {
 }
 
 func Complete(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64, statusCode int, sendErr error) error {
+	return CompleteWithCooldown(ctx, db, claim, tick, statusCode, sendErr, 0)
+}
+
+func CompleteWithCooldown(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64, statusCode int, sendErr error, cooldown int64) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -267,6 +271,10 @@ func Complete(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64,
 		nextStatus = delivery.Terminal
 		diagnostic = fmt.Sprintf("HTTP %d", statusCode)
 	}
+	applyCooldown := (statusCode == 429 || statusCode == 503) && cooldown > 0
+	if applyCooldown {
+		dueTick = max(dueTick, tick+cooldown)
+	}
 	if disposition == "retryable" {
 		var attempts, maxAttempts int
 		if err := tx.QueryRowContext(ctx, "SELECT attempts_in_epoch, max_attempts FROM deliveries WHERE id = ?", claim.DeliveryID).Scan(&attempts, &maxAttempts); err != nil {
@@ -286,6 +294,12 @@ func Complete(ctx context.Context, db *sql.DB, claim delivery.Claim, tick int64,
 	}
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return fmt.Errorf("stale completion rejected for %s", claim.DeliveryID)
+	}
+	if applyCooldown {
+		if _, err := tx.ExecContext(ctx, `UPDATE destinations SET next_eligible_tick = MAX(next_eligible_tick, ?)
+			WHERE id = ?`, tick+cooldown, claim.Destination); err != nil {
+			return err
+		}
 	}
 	var nullableStatus any
 	if statusCode != 0 {
@@ -347,4 +361,10 @@ func ApplyReceiverEffect(ctx context.Context, db *sql.DB, deliveryID, payload st
 		return err
 	}
 	return tx.Commit()
+}
+
+func JournalRejectedRequest(ctx context.Context, db *sql.DB, deliveryID string) error {
+	_, err := db.ExecContext(ctx, "INSERT INTO request_journal(delivery_id, payload, received_at) VALUES(?, '', ?)",
+		deliveryID, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
