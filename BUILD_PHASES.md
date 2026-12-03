@@ -1,5 +1,11 @@
 # Hookshift build phases
 
+## Follow-up — Receiver-backed route recovery
+
+Run receiver outage, broken destination, and partial fanout through the existing loopback transport and check the receiver journal separately from the sender's attempts. Exercise both canonical and losing routes. Keep the remaining product and release gaps in [Current limitations](LIMITATIONS.md).
+
+Acceptance: recovery records 3 requests and 1 shipment after an outage, route repair records the original HTTP 404 and ships under the same delivery ID, and partial fanout retries Shipping without repeating Inventory. Losing routes preserve receiver evidence of the incomplete recovery. Run the full tests, race detector, and vet before committing.
+
 This execution plan distills `webhook-terminal-game-plan.md` into dependency-ordered delivery gates. A phase is committed and pushed only after every listed acceptance check passes.
 
 ## Phase 0 — Compatibility spike

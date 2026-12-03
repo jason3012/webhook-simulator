@@ -1,9 +1,13 @@
-# Current limitations
+# Current limitations and proposed solutions
 
-- The alternate-screen mission picker launches guided line-oriented play. The proposed live multi-panel dashboard is still outstanding. Several campaign routes use simulated sender outcomes without a separate HTTP receiver.
-- macOS arm64 and Linux amd64 passed packaged-binary checks on hosted runners. Clean-machine browser download and OS trust checks remain open.
-- Archives are unsigned and not notarized. No smooth downloaded-first-run claim is made for macOS.
-- Benchmark coverage reports deterministic database batch throughput. It does not yet report real HTTP p50/p95 latency or parallel worker scaling.
-- A structured external playtest with three to five people has not been run, so the proposed two- and five-minute UX targets remain unverified.
-- `THIRD_PARTY_NOTICES.md` identifies the dependency source of truth but still requires a license review before publication.
-- The release gate rejected Go 1.25.6 after `govulncheck` found reachable standard-library vulnerabilities. The candidate now pins Go 1.26.11; every gate and the scan must remain green before tagging.
+| Gap | Proposed solution | Acceptance evidence |
+|---|---|---|
+| The mission picker opens guided line-oriented play. | Keep incident actions and snapshots in one controller. Render the queue, worker leases, and receiver log in Bubble Tea, with a compact single-panel layout on narrow terminals. | Drive the same incident from the dashboard and headless verifier. The outcomes match after resize, quit, and interrupt checks in a pseudo-terminal. |
+| Worker, replay-race, slow-destination, poison, ordered-state, and retry-storm campaign routes still include simulated sender outcomes. The rate-limit losing path does too. | Extend the loopback fixtures with response barriers, payload rejection, and persisted receiver state. Use worker barriers for lease races and a blocked Shipping response for the isolation exercise. Share the HTTP 429 fixture between both rate-limit paths. Keep the process-kill probes as separate crash evidence. | Each path has a receiver journal and assertions tied to the incident. A crash before send produces zero requests before replacement. |
+| The receiver-outage exercise uses HTTP 503 before restoration. | Add a separate connection-refused exercise by stopping and restarting an app-owned listener on its reserved endpoint. | The sender records failed attempts while the receiver sees no arrivals. Restoration produces one shipment under the original delivery ID. |
+| Benchmarks measure SQLite batch throughput. | Add a loopback workload runner with real workers and timestamp each accepted order through acknowledgement. Use fixed workloads for healthy traffic, outage recovery, and destination isolation. | Record repeated runs at 1, 2, and 4 workers with p50/p95 latency, throughput, recovery time, healthy queue age, requests per delivery, and raw data. |
+| Native CI covers packaged binaries on macOS arm64 and Linux amd64. Browser download and OS trust remain unverified. | Download the exact draft assets on clean systems. Test the macOS candidate using Developer ID signing and notarization when credentials are available. Keep a source-install path documented. | Verify checksums, launch as a standard user from a path with spaces, finish the tutorial, run offline verification, and record platform and trust behavior. |
+| The proposed tutorial and first-incident time targets lack player evidence. | Recruit three to five first-time players and record time, errors, and points where they need help. | Participants complete the tutorial and one incident without coaching. Record observed times and use the proposed two- and five-minute targets to prioritize fixes. |
+| Third-party notices still need review. | Generate a dependency license inventory from the tagged build, collect required upstream texts, and review the packaged notices. | Review every linked dependency and confirm the exact archives include the required notices. |
+
+The Go 1.25.6 vulnerability scan failed. The candidate pins Go 1.26.11, which passed the scan. Repeat the scan against tagged source before drafting a release.

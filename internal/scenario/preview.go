@@ -22,7 +22,7 @@ func VerifyPreview(ctx context.Context, incident string, seed int64) (Verificati
 	case "rate-limit":
 		return verifyRateLimit(ctx, seed)
 	case "partial-fanout":
-		return verifyPartialFanout(ctx, seed)
+		return verifyPartialFanout(ctx, seed, false)
 	default:
 		return Verification{}, errors.New("unknown preview incident")
 	}
@@ -139,60 +139,58 @@ func verifyRateLimit(ctx context.Context, seed int64) (Verification, error) {
 	return result, nil
 }
 
-func verifyPartialFanout(ctx context.Context, seed int64) (Verification, error) {
-	db, cleanup, err := previewDB()
+func verifyPartialFanout(ctx context.Context, seed int64, losing bool) (Verification, error) {
+	var failed atomic.Bool
+	runtime, err := startRouteIncident(func(r *http.Request) int {
+		if r.URL.Path == "/shipping" && !failed.Swap(true) {
+			return http.StatusServiceUnavailable
+		}
+		return http.StatusNoContent
+	})
 	if err != nil {
 		return Verification{}, err
 	}
-	defer cleanup()
+	defer runtime.close()
+	db := runtime.sender
 	ids, err := sqlitestore.PublishMany(ctx, db, eventID(seed), `{}`, []sqlitestore.Destination{
-		{ID: "shipping", Route: "fixture://shipping"},
-		{ID: "inventory", Route: "fixture://inventory"},
+		{ID: "shipping", Route: runtime.route("/shipping")},
+		{ID: "inventory", Route: runtime.route("/inventory")},
 	}, 0, 3)
 	if err != nil {
 		return Verification{}, err
 	}
 	shipping, inventory := ids[0], ids[1]
-	shippingClaim, err := sqlitestore.ClaimDelivery(ctx, db, shipping, "worker-a", 0, 5)
+	shippingSnapshot, err := runtime.attempt(ctx, shipping, 0)
 	if err != nil {
 		return Verification{}, err
 	}
-	if err := sqlitestore.Complete(ctx, db, shippingClaim, 0, 503, nil); err != nil {
-		return Verification{}, err
-	}
-	inventoryClaim, err := sqlitestore.ClaimDelivery(ctx, db, inventory, "worker-b", 0, 5)
+	inventorySnapshot, err := runtime.attempt(ctx, inventory, 0)
 	if err != nil {
 		return Verification{}, err
 	}
-	if err := sqlitestore.Complete(ctx, db, inventoryClaim, 0, 204, nil); err != nil {
+	firstStatus := shippingSnapshot.LastError
+	if !losing {
+		replayed, err := sqlitestore.ReplayNow(ctx, db, shipping, 1)
+		if err != nil {
+			return Verification{}, err
+		}
+		if !replayed {
+			return Verification{}, errors.New("shipping replay was ineligible")
+		}
+		shippingSnapshot, err = runtime.attempt(ctx, shipping, 1)
+		if err != nil {
+			return Verification{}, err
+		}
+	}
+	var inventoryRequests int
+	if err := runtime.receiver.QueryRowContext(ctx, "SELECT COUNT(*) FROM request_journal WHERE delivery_id = ?", inventory).Scan(&inventoryRequests); err != nil {
 		return Verification{}, err
 	}
-	replayed, err := sqlitestore.ReplayNow(ctx, db, shipping, 1)
-	if err != nil {
-		return Verification{}, err
-	}
-	shippingClaim, err = sqlitestore.ClaimDelivery(ctx, db, shipping, "worker-a", 1, 5)
-	if err != nil {
-		return Verification{}, err
-	}
-	if err := sqlitestore.Complete(ctx, db, shippingClaim, 1, 204, nil); err != nil {
-		return Verification{}, err
-	}
-	shippingSnapshot, err := sqlitestore.GetSnapshot(ctx, db, shipping)
-	if err != nil {
-		return Verification{}, err
-	}
-	inventorySnapshot, err := sqlitestore.GetSnapshot(ctx, db, inventory)
-	if err != nil {
-		return Verification{}, err
-	}
-	assertions := []Assertion{
-		assert("targeted replay accepted", 1, boolInt(replayed)),
+	return runtime.verifyReceiver(ctx, "partial-fanout", seed, losing, []delivery.Snapshot{shippingSnapshot, inventorySnapshot}, 3, 2,
+		assert("Shipping reported an outage", 1, boolInt(firstStatus == "HTTP 503")),
 		assert("shipping attempts", 2, shippingSnapshot.Attempts),
-		assert("inventory attempts", 1, inventorySnapshot.Attempts),
-		assert("both destinations delivered", 2, boolInt(shippingSnapshot.Status == delivery.Delivered)+boolInt(inventorySnapshot.Status == delivery.Delivered)),
-	}
-	return previewResult("partial-fanout", seed, []delivery.Snapshot{shippingSnapshot, inventorySnapshot}, assertions), nil
+		assert("Inventory HTTP requests", 1, inventoryRequests),
+		assert("both destinations delivered", 2, boolInt(shippingSnapshot.Status == delivery.Delivered)+boolInt(inventorySnapshot.Status == delivery.Delivered)))
 }
 
 func previewDB() (*sql.DB, func(), error) {

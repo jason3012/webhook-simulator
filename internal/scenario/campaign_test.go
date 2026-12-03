@@ -27,3 +27,28 @@ func TestAllCampaignCanonicalAndLosingRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestRouteIncidentsObserveReceiverActivity(t *testing.T) {
+	for _, test := range []struct {
+		incident, path      string
+		requests, shipments int
+	}{
+		{"receiver-offline", "canonical", 3, 1},
+		{"receiver-offline", "losing", 2, 0},
+		{"broken-destination", "canonical", 2, 1},
+		{"broken-destination", "losing", 1, 0},
+		{"partial-fanout", "canonical", 3, 2},
+		{"partial-fanout", "losing", 2, 1},
+	} {
+		t.Run(test.incident+"/"+test.path, func(t *testing.T) {
+			result, err := VerifyCampaign(context.Background(), test.incident, 42, test.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Requests != test.requests || result.Shipments != test.shipments || result.Receipts != test.shipments {
+				t.Fatalf("receiver evidence = %d requests, %d receipts, %d shipments; want %d requests and %d effects",
+					result.Requests, result.Receipts, result.Shipments, test.requests, test.shipments)
+			}
+		})
+	}
+}

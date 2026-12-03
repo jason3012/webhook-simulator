@@ -288,7 +288,7 @@ func chooseRoute(reader *bufio.Reader, first, second, firstPath, secondPath stri
 }
 
 var campaignChoices = map[string][3]string{
-	"receiver-offline":   {"Shipping is refusing connections. The carrier expects to restore service after the next failed attempt.", "Preserve another retry for restoration", "Use up the remaining retries before restoration"},
+	"receiver-offline":   {"Shipping is returning HTTP 503. The carrier expects to restore service after the next failed attempt.", "Preserve another retry for restoration", "Use up the remaining retries before restoration"},
 	"broken-destination": {"Shipping returned HTTP 404 for its configured route.", "Repair the route and reopen the existing delivery", "Leave the failed order terminal"},
 	"worker-crash":       {"A worker disappeared after claiming a delivery.", "Advance past expiry and assign a replacement", "Leave the claim with the missing worker"},
 	"stale-worker":       {"Worker A is late and its lease has expired.", "Let a new worker claim and finish the order", "Keep the original worker assigned"},

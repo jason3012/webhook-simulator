@@ -4,15 +4,15 @@
 
 | # | Incident | Canonical evidence |
 |---:|---|---|
-| 1 | Receiver offline | Finite retries preserve accepted work until restoration; premature exhaustion is terminal. |
+| 1 | Receiver offline | Shipping returns real HTTP 503 until restoration. The receiver journal records three requests and one shipment on recovery. |
 | 2 | Lost response | Two physical requests under one delivery ID create one shipment. |
-| 3 | Broken destination | The 404 remains in attempt history after route repair reopens the same delivery in a new retry epoch. |
+| 3 | Broken destination | The loopback receiver returns HTTP 404 on the wrong route. Repair reopens the same delivery and the receiver ships once. |
 | 4 | Worker crash | An expired durable claim is recovered and completed by a replacement. |
 | 5 | Stale worker | A generation- and owner-fenced completion cannot overwrite the replacement's success. |
 | 6 | Replay race | Repeated replay commands coalesce before one attempt is reserved. |
 | 7 | Rate limit | Destination cooldown persists across database reopen and blocks early claim. |
 | 8 | Slow destination | Inventory can complete while Shipping holds its destination capacity. |
-| 9 | Partial fanout | Only the failed Shipping delivery is replayed; Inventory retains one attempt. |
+| 9 | Partial fanout | Only the failed Shipping delivery is replayed. The receiver journal records one Inventory request and two Shipping requests. |
 | 10 | Poisonous event | The invalid event stays quarantined while a corrected event gets a new delivery ID. |
 | 11 | Ordered state | A rejected version 2 remains in history, then version 1 and reopened version 2 complete in order. |
 | 12 | Retry storm | Targeting the healthy destination protects its work before draining the failing cohort. |
