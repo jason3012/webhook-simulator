@@ -147,13 +147,37 @@ func DestinationCooldown(ctx context.Context, db *sql.DB, destinationID string) 
 }
 
 func RecoverExpired(ctx context.Context, db *sql.DB, tick int64) (int64, error) {
-	result, err := db.ExecContext(ctx, `UPDATE deliveries SET status = ?, due_tick = ?, lease_owner = NULL,
-		lease_deadline = NULL, last_error = 'lease expired' WHERE status = ? AND lease_deadline < ?`,
-		delivery.RetryWait, tick, delivery.Inflight, tick)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE attempts SET completion_tick = ?, disposition = 'unknown',
+		diagnostic = 'lease expired before completion' WHERE disposition = 'inflight' AND EXISTS (
+			SELECT 1 FROM deliveries d WHERE d.id = attempts.delivery_id AND d.status = ?
+			AND d.generation = attempts.generation AND d.lease_deadline < ?
+		)`, tick, delivery.Inflight, tick)
+	if err != nil {
+		return 0, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE deliveries
+		SET status = CASE WHEN attempts_in_epoch >= max_attempts THEN ? ELSE ? END,
+		due_tick = ?, lease_owner = NULL, lease_deadline = NULL,
+		last_error = CASE WHEN attempts_in_epoch >= max_attempts
+			THEN 'lease expired; retry budget exhausted' ELSE 'lease expired' END
+		WHERE status = ? AND lease_deadline < ?`,
+		delivery.Terminal, delivery.RetryWait, tick, delivery.Inflight, tick)
+	if err != nil {
+		return 0, err
+	}
+	recovered, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return recovered, nil
 }
 
 func ReplayNow(ctx context.Context, db *sql.DB, deliveryID string, tick int64) (bool, error) {
