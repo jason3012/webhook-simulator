@@ -9,7 +9,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/jason3012/webhook-simulator/internal/delivery"
 	"github.com/jason3012/webhook-simulator/internal/scenario"
 )
 
@@ -17,11 +16,11 @@ type BoardConfig struct {
 	Title, Briefing, Action, Alternative string
 	NoColor                              bool
 	Execute                              func(context.Context, bool) (scenario.Verification, error)
-	Observe                              func(context.Context, func(delivery.Snapshot) (string, error)) (scenario.Verification, error)
+	Observe                              func(context.Context, func(scenario.Verification) (bool, error)) (scenario.Verification, error)
 }
 
 type boardEvent struct {
-	snapshot *delivery.Snapshot
+	snapshot *scenario.Verification
 	result   scenario.Verification
 	err      error
 }
@@ -30,7 +29,7 @@ type board struct {
 	ctx                          context.Context
 	config                       BoardConfig
 	events                       chan boardEvent
-	choice                       chan string
+	choice                       chan bool
 	width, height, panel, offset int
 	ready, running, finished     bool
 	result                       scenario.Verification
@@ -49,10 +48,7 @@ func (b board) receive() tea.Cmd {
 }
 
 func (b board) Init() tea.Cmd {
-	if b.running {
-		return b.receive()
-	}
-	return nil
+	return b.receive()
 }
 
 func (b board) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -62,7 +58,7 @@ func (b board) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case boardEvent:
 		if msg.snapshot != nil {
 			b.running, b.ready = false, true
-			b.result.Deliveries = []delivery.Snapshot{*msg.snapshot}
+			b.result = *msg.snapshot
 			return b, b.receive()
 		}
 		b.running, b.finished = false, true
@@ -86,18 +82,7 @@ func (b board) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			b.ready, b.running = false, true
-			if b.config.Observe != nil {
-				path := "stable-retry"
-				if alternative {
-					path = "fresh-event"
-				}
-				b.choice <- path
-				return b, nil
-			}
-			return b, func() tea.Msg {
-				result, err := b.config.Execute(b.ctx, alternative)
-				return boardEvent{result: result, err: err}
-			}
+			b.choice <- alternative
 		}
 	}
 	return b, nil
@@ -150,7 +135,7 @@ func (b board) View() tea.View {
 		body = boardColumn(panels[b.panel], width, max(2, b.height-10), b.offset, false)
 	}
 	briefing := b.config.Briefing
-	if b.config.Observe != nil && b.ready {
+	if b.config.Title == "lost response" && b.ready {
 		briefing = "Shipping disconnected before acknowledging the original delivery."
 	}
 	var action string
@@ -193,29 +178,41 @@ func boardColumn(lines []string, width, height, offset int, padded bool) string 
 
 func Dashboard(ctx context.Context, input io.Reader, output io.Writer, config BoardConfig) (scenario.Verification, bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	b := board{ctx: ctx, config: config, ready: config.Observe == nil}
-	if config.Observe != nil {
-		b.events = make(chan boardEvent, 2)
-		b.choice = make(chan string, 1)
-		b.running = true
-		go func() {
-			result, err := config.Observe(ctx, func(snapshot delivery.Snapshot) (string, error) {
+	done := make(chan struct{})
+	defer func() {
+		cancel()
+		<-done
+	}()
+	b := board{ctx: ctx, config: config, ready: config.Observe == nil, running: config.Observe != nil,
+		events: make(chan boardEvent, 2), choice: make(chan bool, 1)}
+	go func() {
+		defer close(done)
+		var result scenario.Verification
+		var err error
+		if config.Observe != nil {
+			result, err = config.Observe(ctx, func(snapshot scenario.Verification) (bool, error) {
 				select {
 				case b.events <- boardEvent{snapshot: &snapshot}:
 				case <-ctx.Done():
-					return "", ctx.Err()
+					return false, ctx.Err()
 				}
 				select {
 				case path := <-b.choice:
 					return path, nil
 				case <-ctx.Done():
-					return "", ctx.Err()
+					return false, ctx.Err()
 				}
 			})
-			b.events <- boardEvent{result: result, err: err}
-		}()
-	}
+		} else {
+			select {
+			case alternative := <-b.choice:
+				result, err = config.Execute(ctx, alternative)
+			case <-ctx.Done():
+				return
+			}
+		}
+		b.events <- boardEvent{result: result, err: err}
+	}()
 	final, err := tea.NewProgram(b, tea.WithContext(ctx), tea.WithInput(input), tea.WithOutput(output)).Run()
 	if err != nil {
 		if errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {

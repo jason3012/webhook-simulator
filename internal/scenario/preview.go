@@ -49,6 +49,10 @@ func verifyStaleWorker(ctx context.Context, seed int64, losing bool) (Verificati
 		return Verification{}, err
 	}
 	status, sendErr := runtime.client.Send(ctx, workerA.Route, workerA.DeliveryID, workerA.Payload)
+	losing, err = runtime.decide(ctx, losing)
+	if err != nil {
+		return Verification{}, err
+	}
 	if losing {
 		if err := sqlitestore.Complete(ctx, db, workerA, 0, status, sendErr); err != nil {
 			return Verification{}, err
@@ -112,6 +116,10 @@ func verifyRateLimit(ctx context.Context, seed int64, losing bool) (Verification
 		return Verification{}, err
 	}
 	first, err := runtime.attempt(ctx, id, 0)
+	if err != nil {
+		return Verification{}, err
+	}
+	losing, err = runtime.decide(ctx, losing)
 	if err != nil {
 		return Verification{}, err
 	}
@@ -192,6 +200,10 @@ func verifyPartialFanout(ctx context.Context, seed int64, losing bool) (Verifica
 		return Verification{}, err
 	}
 	firstStatus := shippingSnapshot.LastError
+	losing, err = runtime.decide(ctx, losing)
+	if err != nil {
+		return Verification{}, err
+	}
 	if !losing {
 		replayed, err := sqlitestore.ReplayNow(ctx, db, shipping, 1)
 		if err != nil {

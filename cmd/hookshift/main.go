@@ -282,9 +282,6 @@ func runDashboard(incident string, seed int64, progressPath string, noColor bool
 	case "lost-response":
 		config.Briefing = "Recover the order without creating a duplicate shipment."
 		config.Action, config.Alternative = "Wait for the original delivery to retry", "Publish a fresh event"
-		config.Observe = func(ctx context.Context, choose func(delivery.Snapshot) (string, error)) (scenario.Verification, error) {
-			return scenario.PlayLostResponse(ctx, seed, choose)
-		}
 	default:
 		decision, ok := campaignChoices[incident]
 		if !ok {
@@ -292,12 +289,10 @@ func runDashboard(incident string, seed int64, progressPath string, noColor bool
 			return 2
 		}
 		config.Briefing, config.Action, config.Alternative = decision[0], decision[1], decision[2]
-		config.Execute = func(ctx context.Context, alternative bool) (scenario.Verification, error) {
-			path := "canonical"
-			if alternative {
-				path = "losing"
-			}
-			return scenario.VerifyCampaign(ctx, incident, seed, path)
+	}
+	if incident != "tutorial" {
+		config.Observe = func(ctx context.Context, choose func(scenario.Verification) (bool, error)) (scenario.Verification, error) {
+			return scenario.PlayCampaign(ctx, incident, seed, choose)
 		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

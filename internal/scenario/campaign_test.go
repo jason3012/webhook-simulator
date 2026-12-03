@@ -34,7 +34,7 @@ func TestRouteIncidentsObserveReceiverActivity(t *testing.T) {
 		requests, shipments int
 	}{
 		{"receiver-offline", "canonical", 3, 1},
-		{"receiver-offline", "losing", 2, 0},
+		{"receiver-offline", "losing", 3, 0},
 		{"broken-destination", "canonical", 2, 1},
 		{"broken-destination", "losing", 1, 0},
 		{"partial-fanout", "canonical", 3, 2},
@@ -67,5 +67,34 @@ func TestRouteIncidentsObserveReceiverActivity(t *testing.T) {
 					result.Requests, result.Receipts, result.Shipments, test.requests, test.shipments)
 			}
 		})
+	}
+}
+
+func TestLiveDecisionsMatchHeadlessPaths(t *testing.T) {
+	for _, incident := range CampaignIncidents {
+		for _, path := range []string{"canonical", "losing"} {
+			t.Run(incident+"/"+path, func(t *testing.T) {
+				ctx := context.Background()
+				want, err := VerifyCampaign(ctx, incident, 42, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				calls := 0
+				got, err := PlayCampaign(ctx, incident, 42, func(snapshot Verification) (bool, error) {
+					calls++
+					if len(snapshot.Deliveries) == 0 || snapshot.Requests != len(snapshot.Arrivals) {
+						t.Fatalf("missing live evidence: %+v", snapshot)
+					}
+					return path == "losing", nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if calls != 1 || got.Passed != want.Passed || got.Path != want.Path || got.Requests != want.Requests ||
+					got.Shipments != want.Shipments || len(got.Attempts) != len(want.Attempts) {
+					t.Fatalf("live decisions = %d, result = %+v, headless = %+v", calls, got, want)
+				}
+			})
+		}
 	}
 }

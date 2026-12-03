@@ -146,11 +146,7 @@ func campaignOffline(ctx context.Context, seed int64, losing bool) (Verification
 	}
 	defer runtime.close()
 	db := runtime.sender
-	max := 3
-	if losing {
-		max = 2
-	}
-	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", runtime.route("/shipping"), 0, max)
+	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", runtime.route("/shipping"), 0, 3)
 	if err != nil {
 		return Verification{}, err
 	}
@@ -159,11 +155,13 @@ func campaignOffline(ctx context.Context, seed int64, losing bool) (Verification
 			return Verification{}, err
 		}
 	}
-	if !losing {
-		restored.Store(true)
-		if _, err := runtime.attempt(ctx, id, 3); err != nil {
-			return Verification{}, err
-		}
+	losing, err = runtime.decide(ctx, losing)
+	if err != nil {
+		return Verification{}, err
+	}
+	restored.Store(!losing)
+	if _, err := runtime.attempt(ctx, id, 3); err != nil {
+		return Verification{}, err
 	}
 	snapshot, err := sqlitestore.GetSnapshot(ctx, db, id)
 	if err != nil {
@@ -190,6 +188,10 @@ func campaignBrokenRoute(ctx context.Context, seed int64, losing bool) (Verifica
 		return Verification{}, err
 	}
 	snapshot, err := runtime.attempt(ctx, id, 0)
+	if err != nil {
+		return Verification{}, err
+	}
+	losing, err = runtime.decide(ctx, losing)
 	if err != nil {
 		return Verification{}, err
 	}
@@ -223,6 +225,10 @@ func campaignWorkerCrash(ctx context.Context, runtime *run, seed int64, losing b
 	if _, err := sqlitestore.ClaimDelivery(ctx, db, id, "worker-a", 0, 5); err != nil {
 		return nil, nil, err
 	}
+	losing, err = runtime.decide(ctx, losing)
+	if err != nil {
+		return nil, nil, err
+	}
 	if !losing {
 		if _, err := sqlitestore.RecoverExpired(ctx, db, 6); err != nil {
 			return nil, nil, err
@@ -238,6 +244,10 @@ func campaignWorkerCrash(ctx context.Context, runtime *run, seed int64, losing b
 func campaignReplayRace(ctx context.Context, runtime *run, seed int64, losing bool) ([]delivery.Snapshot, []Assertion, error) {
 	db := runtime.sender
 	id, err := sqlitestore.Publish(ctx, db, eventID(seed), `{}`, "shipping", runtime.route("/shipping"), 5, 3)
+	if err != nil {
+		return nil, nil, err
+	}
+	losing, err = runtime.decide(ctx, losing)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -276,6 +286,10 @@ func campaignSlowDestination(ctx context.Context, runtime *run, seed int64, losi
 	if err != nil {
 		return nil, nil, err
 	}
+	losing, err = runtime.decide(ctx, losing)
+	if err != nil {
+		return nil, nil, err
+	}
 	healthyID := inventory
 	if losing {
 		healthyID = ""
@@ -303,6 +317,10 @@ func campaignPoison(ctx context.Context, runtime *run, seed int64, losing bool) 
 		return nil, nil, err
 	}
 	if _, err := sqlitestore.Quarantine(ctx, db, original, "unsupported schema"); err != nil {
+		return nil, nil, err
+	}
+	losing, err = runtime.decide(ctx, losing)
+	if err != nil {
 		return nil, nil, err
 	}
 	if !losing {
@@ -333,6 +351,10 @@ func campaignOrdered(ctx context.Context, runtime *run, seed int64, losing bool)
 		return nil, nil, err
 	}
 	if _, err := runtime.attempt(ctx, v2, 0); err != nil {
+		return nil, nil, err
+	}
+	losing, err = runtime.decide(ctx, losing)
+	if err != nil {
 		return nil, nil, err
 	}
 	if !losing {
@@ -372,6 +394,10 @@ func campaignStorm(ctx context.Context, runtime *run, seed int64, losing bool) (
 		}
 	}
 	inventory, err := sqlitestore.Publish(ctx, db, eventID(seed)+"-inventory", `{}`, "inventory", runtime.route("/inventory"), 1, 3)
+	if err != nil {
+		return nil, nil, err
+	}
+	losing, err = runtime.decide(ctx, losing)
 	if err != nil {
 		return nil, nil, err
 	}

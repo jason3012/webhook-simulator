@@ -88,7 +88,17 @@ func runOrder(ctx context.Context, seed int64, stateDir string, tutorial bool, c
 	if err != nil {
 		return Verification{}, err
 	}
-	path, err := choose(primary)
+	var path string
+	if _, hooked := ctx.Value(decisionKey{}).(decisionFunc); hooked {
+		var fresh bool
+		fresh, err = runtime.decide(ctx, false)
+		path = "stable-retry"
+		if fresh {
+			path = "fresh-event"
+		}
+	} else {
+		path, err = choose(primary)
+	}
 	if err != nil {
 		return Verification{}, err
 	}
